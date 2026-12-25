@@ -1,4 +1,4 @@
-use rig::providers::ollama::Ollama;
+use rig::providers::llamacpp;
 use rig::{Agent, AgentBuilder};
 
 use crate::config::Config;
@@ -7,15 +7,16 @@ use crate::tools::adder::Adder;
 
 /// Construit l'agent rig à partir de la configuration.
 ///
-/// `Ollama::from_env()` lit `OLLAMA_API_BASE_URL` (défaut : le démon local)
-/// et `OLLAMA_API_KEY` (facultatif). Pour un autre provider (OpenAI,
-/// Anthropic, …), remplacer le client et le modèle ci-dessous — le reste du
-/// projet (tools, API HTTP) ne change pas.
+/// Le provider llama.cpp parle l'API OpenAI-compatible de `llama-server` :
+/// `llamacpp::from_env()` lit `LLAMACPP_API_BASE_URL` (défaut :
+/// `http://localhost:8080/v1`) et `LLAMACPP_API_KEY` (facultatif, serveur
+/// sécurisé). Le modèle est identifié par son alias tel que le serveur le
+/// liste (`GET /v1/models`) — voir `LLAMACPP_MODEL` dans la config.
 pub fn build(config: &Config) -> Result<Agent, AppError> {
-    let ollama =
-        Ollama::from_env().map_err(|error| AppError::Config(format!("OLLAMA_API_BASE_URL : {error}")))?;
+    let client = llamacpp::from_env()
+        .map_err(|error| AppError::Config(format!("LLAMACPP_API_BASE_URL : {error}")))?;
 
-    let model = ollama.completion(&config.model);
+    let model = client.chat(&config.model);
 
     let agent = AgentBuilder::new(model)
         .name("assistant")

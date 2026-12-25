@@ -23,7 +23,10 @@ async fn main() -> anyhow::Result<()> {
     let state = state::AppState::new(agent);
 
     let listener = tokio::net::TcpListener::bind(&config.bind_address).await?;
-    tracing::info!("rig-agent-api listening on http://{}", listener.local_addr()?);
+    tracing::info!(
+        "rig-agent-api listening on http://{}",
+        listener.local_addr()?
+    );
 
     axum::serve(listener, api::router(state))
         .with_graceful_shutdown(shutdown_signal())

@@ -1,6 +1,6 @@
 # rig-agent-api
 
-API HTTP (axum) devant un agent agentique (rig 0.47 + Ollama).
+API HTTP (axum) devant un agent agentique (rig 0.47 + llama.cpp).
 
 ## Structure
 
@@ -10,7 +10,7 @@ src/
 ├── config.rs      # configuration lue depuis l'environnement (.env)
 ├── error.rs       # AppError → réponses HTTP (thiserror + IntoResponse)
 ├── state.rs       # AppState partagé (l'agent rig, construit au boot)
-├── agent.rs       # construction de l'agent (client Ollama + tools)
+├── agent.rs       # construction de l'agent (client llama.cpp + tools)
 ├── tools/
 │   └── adder.rs   # outil d'exemple : gabarit pour vos prochains tools
 └── api/
@@ -22,11 +22,19 @@ src/
 ## Démarrage
 
 ```sh
-cp .env.example .env   # puis ajuster OLLAMA_MODEL / OLLAMA_API_BASE_URL
+cp .env.example .env   # puis ajuster LLAMACPP_MODEL / LLAMACPP_API_BASE_URL
 cargo run
 ```
 
 L'API écoute sur `BIND_ADDRESS` (défaut `127.0.0.1:3000`).
+
+> Le backend est `llama-server` (API OpenAI-compatible de llama.cpp). Lancez-le
+> avec le modèle voulu, par exemple :
+> ```sh
+> llama serve --hf-repo ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M --port 8080
+> ```
+> puis pointez `LLAMACPP_API_BASE_URL` sur ce port et `LLAMACPP_MODEL` sur
+> l'alias que le serveur liste (`GET /v1/models`).
 
 ## Endpoints
 
@@ -61,6 +69,7 @@ ici) jusqu'à produire sa réponse finale, dans la limite de `AGENT_MAX_TURNS`.
 
 ## Changer de provider
 
-Tout est concentré dans `src/agent.rs` : remplacer `Ollama::from_env()` par
-le client du provider voulu (OpenAI, Anthropic, …) et le modèle correspondant.
-Le reste du projet (tools, API, erreurs) est indépendant du provider.
+Tout est concentré dans `src/agent.rs` : remplacer `llamacpp::from_env()` par
+le client du provider voulu (OpenAI, Anthropic, Ollama, …) et le modèle
+correspondant. Le reste du projet (tools, API, erreurs) est indépendant du
+provider.
