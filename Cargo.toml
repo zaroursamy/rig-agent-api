@@ -7,10 +7,10 @@ edition = "2024"
 anyhow = "1.0"
 axum = "0.8"
 dotenv = "0.15"
-rig = "0.47"
+rig = { version = "0.47", default-features = false, features = ["agent"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-tokio = { version = "1.49", features = ["macros", "rt-multi-thread", "signal"] }
+tokio = { version = "1.49", features = ["macros", "rt-multi-thread", "signal", "sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

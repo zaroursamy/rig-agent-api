@@ -1,6 +1,7 @@
 # rig-agent-api
 
-API HTTP (axum) devant un agent agentique (rig 0.47 + llama.cpp).
+API HTTP Axum avec un agent Rig 0.47 et un moteur llama.cpp embarqué.
+L’inférence utilise Metal sur Apple Silicon. Le modèle GGUF est chargé au démarrage.
 
 ## Structure
 
@@ -10,7 +11,8 @@ src/
 ├── config.rs      # configuration lue depuis l'environnement (.env)
 ├── error.rs       # AppError → réponses HTTP (thiserror + IntoResponse)
 ├── state.rs       # AppState partagé (l'agent rig, construit au boot)
-├── agent.rs       # construction de l'agent (client llama.cpp + tools)
+├── agent.rs       # construction de l’agent et enregistrement des outils
+├── inference.rs   # transport Rig en mémoire vers le moteur natif
 ├── tools/
 │   └── adder.rs   # outil d'exemple : gabarit pour vos prochains tools
 └── api/
@@ -19,22 +21,26 @@ src/
     └── health.rs  # GET /health
 ```
 
-## Démarrage
+## Démarrage sur Apple Silicon
+
+La compilation demande Rust, CMake 3.24 ou plus et les outils Xcode
+(`xcode-select --install`). CMake récupère les sources de llama.cpp v1.1.1 au
+premier build et les lie statiquement. Pour utiliser une copie locale de cette
+version, passez son chemin via `LLAMACPP_SOURCE_DIR` lors de la compilation.
 
 ```sh
-cp .env.example .env   # puis ajuster LLAMACPP_MODEL / LLAMACPP_API_BASE_URL
-cargo run
+cargo build --release
+LLAMACPP_MODEL_PATH=/chemin/vers/modele.gguf ./target/release/rig-agent-api
 ```
 
-L'API écoute sur `BIND_ADDRESS` (défaut `127.0.0.1:3000`).
+Vous pouvez aussi définir `LLAMACPP_MODEL_PATH` dans `.env` et lancer `make run`.
+Pour un GGUF découpé, indiquez le premier segment et gardez les suivants dans
+le même dossier. L’API écoute sur `BIND_ADDRESS` (`127.0.0.1:3000` par défaut).
 
-> Le backend est `llama-server` (API OpenAI-compatible de llama.cpp). Lancez-le
-> avec le modèle voulu, par exemple :
-> ```sh
-> llama serve --hf-repo ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M --port 8080
-> ```
-> puis pointez `LLAMACPP_API_BASE_URL` sur ce port et `LLAMACPP_MODEL` sur
-> l'alias que le serveur liste (`GET /v1/models`).
+`LLAMACPP_GPU_LAYERS` vaut `auto` par défaut. Utilisez `all` si le modèle et son
+contexte tiennent en mémoire GPU, ou un entier positif pour régler le nombre de
+couches transférées. `LLAMACPP_CONTEXT_SIZE` vaut `4096` par défaut. Les logs
+llama.cpp affichent la taille des poids transférés au GPU.
 
 ## Endpoints
 
@@ -43,6 +49,10 @@ L'API écoute sur `BIND_ADDRESS` (défaut `127.0.0.1:3000`).
 Sonde de vie : `200 ok`.
 
 ### `POST /chat`
+
+Une fois l’API démarrée, lancez `make call` pour envoyer le
+message de test ci-dessous. Si l'API écoute sur une autre adresse, utilisez
+par exemple `make call API_URL=http://127.0.0.1:3001`.
 
 ```sh
 curl -s http://127.0.0.1:3000/chat \
@@ -66,10 +76,3 @@ ici) jusqu'à produire sa réponse finale, dans la limite de `AGENT_MAX_TURNS`.
    (voir `adder.rs` : `NAME`, `Args`, `Output`, `Error`, `description()`,
    `parameters()`, `call()`).
 2. L'enregistrer dans `src/agent.rs` via `AgentBuilder::tool(..)`.
-
-## Changer de provider
-
-Tout est concentré dans `src/agent.rs` : remplacer `llamacpp::from_env()` par
-le client du provider voulu (OpenAI, Anthropic, Ollama, …) et le modèle
-correspondant. Le reste du projet (tools, API, erreurs) est indépendant du
-provider.

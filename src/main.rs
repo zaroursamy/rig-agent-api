@@ -2,6 +2,7 @@ mod agent;
 mod api;
 mod config;
 mod error;
+mod inference;
 mod state;
 mod tools;
 
@@ -9,7 +10,16 @@ use config::Config;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    dotenv::dotenv().ok();
+    match dotenv::dotenv() {
+        Ok(_) => {}
+        Err(error) if error.not_found() => {}
+        Err(dotenv::Error::LineParse(_, _)) => {
+            anyhow::bail!(
+                "syntaxe invalide dans .env. Entourez de guillemets les valeurs qui contiennent des espaces."
+            );
+        }
+        Err(error) => return Err(anyhow::Error::new(error).context("lecture de .env")),
+    }
 
     tracing_subscriber::fmt()
         .with_env_filter(

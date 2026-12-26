@@ -34,11 +34,7 @@ impl IntoResponse for AppError {
             }
             AppError::Config(error) => {
                 tracing::error!(%error, "configuration error");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "erreur de configuration",
-                )
-                    .into_response()
+                (StatusCode::INTERNAL_SERVER_ERROR, "erreur de configuration").into_response()
             }
         }
     }
