@@ -5,12 +5,16 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use candle_core::{DType, Device, Module, Tensor as T, quantized::QMatMul};
 use candle_nn::ops::{sigmoid, softmax};
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 #[derive(Default)]
 struct Layer(HashMap<String, Vec<QMatMul>>);
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Cache {
     conv: Vec<T>,
     state: Option<T>,
@@ -20,6 +24,7 @@ struct Cache {
     tail: Vec<T>,
 }
 
+#[derive(Clone)]
 struct Sequence {
     layers: [Cache; 40],
     ple: Vec<T>,
@@ -36,9 +41,28 @@ pub struct Model {
     offsets: Vec<u64>,
     sizes: Vec<u64>,
     chat: Chat,
+    system: Mutex<Option<Box<Sequence>>>,
+}
+
+// Qwen4 ChatML starts with <|im_start|>system\n ... <|im_end|>.
+// Never retain user messages, tool results or generated tokens.
+fn system_prefix(ids: &[u32]) -> &[u32] {
+    let mut len = 0;
+    while ids[len..].starts_with(&[248045, 8678, 198])
+        && let Some(end) = ids[len..].iter().position(|&id| id == 248046)
+    {
+        len += end + 1;
+        if ids.get(len) == Some(&198) {
+            len += 1;
+        }
+    }
+    &ids[..len]
 }
 
 pub struct Generation {
+    pub cached_tokens: usize,
+    pub prefill: Duration,
+    pub decode: Duration,
     pub text: String,
     pub input_tokens: usize,
     pub output_tokens: usize,
@@ -297,6 +321,7 @@ impl Model {
             offsets,
             sizes,
             chat,
+            system: Mutex::default(),
         })
     }
     fn ngrams(&self, tokens: &[u32]) -> Result<T> {
@@ -362,10 +387,32 @@ impl Model {
             "prompt {} tokens, context {context}, output limit {limit}",
             ids.len()
         );
-        let mut s = Sequence::default();
-        for &id in &ids[..ids.len() - 1] {
+        let start = Instant::now();
+        let prompt = &ids[..ids.len() - 1];
+        let prefix = system_prefix(prompt);
+        let mut cache = self
+            .system
+            .lock()
+            .map_err(|_| anyhow::anyhow!("system cache poisoned"))?;
+        // Candle tensors share storage. Each step replaces tensors without
+        // modifying the snapshot's recurrent state or attention buffers.
+        let mut s = match cache.as_deref() {
+            Some(saved) if saved.tokens == prefix => saved.clone(),
+            _ => Sequence::default(),
+        };
+        let cached_tokens = s.tokens.len();
+        if cached_tokens < prefix.len() {
+            for &id in prefix {
+                self.step(&mut s, id, false)?;
+            }
+            *cache = Some(Box::new(s.clone()));
+        }
+        drop(cache);
+        for &id in &prompt[prefix.len()..] {
             self.step(&mut s, id, false)?;
         }
+        let prefill = start.elapsed();
+        let decode_start = Instant::now();
         let mut id = *ids.last().unwrap();
         let mut out = vec![];
         let mut stopped = false;
@@ -382,6 +429,9 @@ impl Model {
             out.push(id);
         }
         Ok(Generation {
+            cached_tokens,
+            prefill,
+            decode: decode_start.elapsed(),
             text: self.chat.decode(&out)?,
             input_tokens: ids.len(),
             output_tokens: out.len() + usize::from(stopped),
@@ -426,6 +476,16 @@ fn selected_rows(scores: &[f32], pos: usize) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cache_stops_before_user_content() {
+        let ids = include_str!("../tests/fixtures/tool.ref")
+            .lines()
+            .map(|s| s.parse::<u32>().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(system_prefix(&ids), &ids[..133]);
+        assert!(system_prefix(&ids[..131]).is_empty());
+        assert!(system_prefix(&ids[133..]).is_empty());
+    }
     #[test]
     fn sparse_selection_keeps_tail_and_drops_lowest_pool() {
         let scores: Vec<_> = (0..513).map(|x| x as f32).collect();
@@ -482,5 +542,38 @@ fn sparse_attention_with_full_cache() -> Result<()> {
     assert_eq!(y.dims(), [1, 2048]);
     let v = y.flatten_all()?.to_vec1::<f32>()?;
     assert!(v.iter().all(|n| n.is_finite()) && v.iter().any(|n| *n != 0.));
+    Ok(())
+}
+
+#[cfg(all(test, feature = "metal"))]
+#[test]
+#[ignore = "requires local GGUF and Metal"]
+fn system_cache_with_four_layers() -> Result<()> {
+    // One complete GDN/GDN/GDN/QSA group keeps the test small.
+    let mut cp = Checkpoint::open(std::env::var("QWEN4_MODEL_PATH")?)?;
+    cp.tensors.retain(|name, _| {
+        !name.starts_with("blk.") || (0..4).any(|i| name.starts_with(&format!("blk.{i}.")))
+    });
+    let mut model = Model::load(cp, Device::new_metal(0)?)?;
+    model.layers.truncate(4);
+    let run = |system: &str, user: &str| {
+        model.generate(
+            serde_json::json!({"messages":[
+                {"role":"system","content":system},
+                {"role":"user","content":user}
+            ]}),
+            128,
+            3,
+        )
+    };
+    let cold = run("En français", "Bonjour")?;
+    assert_eq!(cold.cached_tokens, 0);
+    let warm = run("En français", "Salut")?;
+    assert!(warm.cached_tokens > 0);
+    assert_eq!(run("En anglais", "Salut")?.cached_tokens, 0);
+    let fresh = run("En français", "Salut")?;
+    assert_eq!(fresh.cached_tokens, 0);
+    assert_eq!(fresh.text, warm.text);
+    assert_eq!(fresh.output_tokens, warm.output_tokens);
     Ok(())
 }

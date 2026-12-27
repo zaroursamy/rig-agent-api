@@ -65,7 +65,7 @@ fn completion(g: Generation, turn: usize) -> Result<Value> {
 }
 
 impl Engine {
-    fn complete(&self, body: &[u8]) -> Result<(StatusCode, Bytes)> {
+    fn complete(&self, body: &[u8], wait: std::time::Duration) -> Result<(StatusCode, Bytes)> {
         let req: Value = serde_json::from_slice(body)?;
         let messages = req["messages"].as_array().context("missing messages")?;
         let turn = messages.len();
@@ -73,6 +73,15 @@ impl Engine {
             tracing::debug!(content=%result["content"], "tool result passed to model");
         }
         let g = self.model.generate(req, self.context, self.limit)?;
+        tracing::info!(
+            wait_ms = wait.as_millis() as u64,
+            prompt_tokens = g.input_tokens,
+            cached_tokens = g.cached_tokens,
+            prefill_ms = g.prefill.as_millis() as u64,
+            output_tokens = g.output_tokens,
+            decode_ms = g.decode.as_millis() as u64,
+            "local inference"
+        );
         let reply = completion(g, turn)?;
         Ok((StatusCode::OK, serde_json::to_vec(&reply)?.into()))
     }
@@ -102,11 +111,13 @@ impl HttpClientExt for LocalInference {
             }
 
             let body = request.into_body();
+            let queued = std::time::Instant::now();
             let engine = engine.lock_owned().await;
-            let (status, body) = tokio::task::spawn_blocking(move || engine.complete(&body))
-                .await
-                .map_err(Error::permanent)?
-                .map_err(|error| Error::Permanent(error.into()))?;
+            let (status, body) =
+                tokio::task::spawn_blocking(move || engine.complete(&body, queued.elapsed()))
+                    .await
+                    .map_err(Error::permanent)?
+                    .map_err(|error| Error::Permanent(error.into()))?;
             let body: LazyBody = Box::pin(async move { Ok(body) });
 
             Ok(Response::builder()
@@ -142,6 +153,9 @@ mod tests {
         completion(
             Generation {
                 text: text.into(),
+                cached_tokens: 0,
+                prefill: Default::default(),
+                decode: Default::default(),
                 input_tokens: 7,
                 output_tokens: 5,
                 stopped: true,

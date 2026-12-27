@@ -47,8 +47,17 @@ Avec un fichier `.env`, utilisez `make run`. Le serveur écoute par défaut sur
 
 Les anciennes options GPU, serveur et sources de llama.cpp sont ignorées.
 Le modèle décode en mode glouton avec réflexion désactivée. Le moteur traite
-le prompt token par token. Chaque appel repart de zéro, y compris au retour
-d’un outil. Un verrou sérialise les inférences exécutées sur des threads bloquants.
+le prompt token par token. Il conserve un seul préfixe système en mémoire,
+outils compris. Si les tokens correspondent exactement, chaque appel reprend
+une copie de cet état. Les messages utilisateur et les résultats des outils
+restent hors du cache. Un verrou sérialise les inférences sur des threads bloquants.
+
+Le log `local inference` indique l’attente avant exécution (`wait_ms`), le nombre
+de tokens réutilisés (`cached_tokens`) sur le total (`prompt_tokens`), le temps
+de traitement du prompt hors dernier token (`prefill_ms`) et la génération
+du premier token et des suivants (`decode_ms`, `output_tokens`).
+Les compteurs HTTP incluent toujours le prompt complet.
+
 Les requêtes longues peuvent donc prendre plusieurs minutes.
 Le périmètre se limite au texte sans streaming, vision ni MTP.
 

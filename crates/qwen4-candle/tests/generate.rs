@@ -14,6 +14,8 @@ fn greedy_resets_state() -> anyhow::Result<()> {
         a.text
     );
     assert_eq!(a.input_tokens, 25);
+    assert_eq!(a.cached_tokens, 0);
+    assert!(b.cached_tokens > 0 && b.cached_tokens < b.input_tokens);
     assert!(!a.text.trim().is_empty());
     assert_eq!(a.text, b.text);
     assert_eq!(a.output_tokens, b.output_tokens);
