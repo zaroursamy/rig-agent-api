@@ -1,6 +1,7 @@
 """Compare synchronized Metal inference on one Qwen4 checkpoint."""
 import os
 from pathlib import Path
+import shlex
 from statistics import median
 import subprocess
 import sys
@@ -9,6 +10,13 @@ root = Path(__file__).resolve().parents[1]
 if len(sys.argv) != 2:
     sys.exit("Usage: python3 scripts/bench.py /path/to/qwen-bench")
 model = os.environ.get("QWEN4_MODEL_PATH") or os.environ.get("LLAMACPP_MODEL_PATH")
+if not model and (root / ".env").is_file():
+    paths = {}
+    for line in (root / ".env").read_text().splitlines():
+        key, _, value = line.strip().removeprefix("export ").partition("=")
+        if key.strip() in ("QWEN4_MODEL_PATH", "LLAMACPP_MODEL_PATH"):
+            paths[key.strip()] = " ".join(shlex.split(value, comments=True))
+    model = paths.get("QWEN4_MODEL_PATH") or paths.get("LLAMACPP_MODEL_PATH")
 if not model:
     sys.exit("Set QWEN4_MODEL_PATH to the first GGUF shard")
 # Preserve shard names even when the checkpoint is a symlink.

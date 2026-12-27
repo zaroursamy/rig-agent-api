@@ -215,16 +215,28 @@ dépassant le budget QSA de 2 048 tokens reste à mesurer.
 
 ### Benchmark comparatif Metal
 
-Avec les mêmes variables que pour la parité, compiler le programme de mesure
-séparément de l’API. Vérifier dans le journal llama.cpp que les 41 couches
-(projection de sortie comprise) sont sur le GPU.
+Depuis la racine du dépôt, lancez le comparatif avec le modèle configuré
+dans l’environnement ou, à défaut, dans `.env` (`QWEN4_MODEL_PATH` ou
+`LLAMACPP_MODEL_PATH`).
 
 ```sh
-clang -O3 -I"$LLAMA_SRC/include" -I"$LLAMA_SRC/ggml/include" scripts/bench.c \
-  -L"$LLAMA_LIB" -Wl,-rpath,"$LLAMA_LIB" -llama -o /tmp/qwen-bench
-python3 scripts/bench.py /tmp/qwen-bench 2> /tmp/qwen-bench.log
-grep offloaded /tmp/qwen-bench.log
+make bench-candle-llama
 ```
+
+La cible compile `scripts/bench.c` dans `target/qwen-bench`. Elle réutilise
+les sources de `../llama.cpp` ou les anciennes compilations locales sous
+`target/` et l’archive `target/llama-metal/librig_llama_native.a` si disponible.
+Sur une installation séparée de llama.cpp, indiquez les mêmes chemins que
+pour la parité. Pour réutiliser un exécutable déjà compilé depuis
+`scripts/bench.c`, passez son chemin via `LLAMA_BENCH`.
+
+```sh
+make bench-candle-llama LLAMA_SRC=/chemin/llama.cpp LLAMA_LIB=/chemin/llama.cpp/build/bin
+make bench-candle-llama LLAMA_BENCH=/tmp/qwen-bench
+```
+
+Le journal `target/bench-candle-llama.log` permet de vérifier que llama.cpp
+place les 41 couches sur le GPU, projection de sortie comprise.
 
 Les deux processus utilisent successivement le même GGUF et les 160 premiers
 tokens de `tests/fixtures/tool.ref` dans la crate. Après un passage de chauffe,
