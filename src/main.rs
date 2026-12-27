@@ -29,7 +29,8 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let config = Config::from_env()?;
-    let agent = agent::build(&config)?;
+    let settings = config.clone();
+    let agent = tokio::task::spawn_blocking(move || agent::build(&settings)).await??;
     let state = state::AppState::new(agent);
 
     let listener = tokio::net::TcpListener::bind(&config.bind_address).await?;

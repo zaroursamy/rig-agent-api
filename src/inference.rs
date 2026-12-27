@@ -1,101 +1,91 @@
-use std::ffi::{CString, c_char, c_int, c_void};
-use std::path::Path;
-use std::ptr::{NonNull, null_mut};
-use std::sync::Arc;
-
-use anyhow::{Context, anyhow};
+use anyhow::{Context, Result, ensure};
+use qwen4_candle::{Generation, Model};
 use rig::http_client::{
     self, Bytes, Error, HttpClientExt, LazyBody, Method, MultipartForm, Request, Response,
     StatusCode, StreamingResponse,
 };
+use serde_json::{Value, json};
+use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use crate::config::Config;
 
-unsafe extern "C" {
-    fn rig_llama_load(
-        path: *const c_char,
-        context_size: i32,
-        gpu_layers: i32,
-        error: *mut *mut c_void,
-    ) -> *mut c_void;
-    fn rig_llama_free(model: *mut c_void);
-    fn rig_llama_complete(model: *mut c_void, body: *const u8, length: usize) -> *mut c_void;
-    fn rig_llama_result_status(response: *const c_void) -> c_int;
-    fn rig_llama_result_data(response: *const c_void, length: *mut usize) -> *const u8;
-    fn rig_llama_result_free(response: *mut c_void);
+struct Engine {
+    model: Model,
+    context: usize,
+    limit: usize,
 }
 
-struct Engine(NonNull<c_void>);
+fn take<'a>(input: &mut &'a str, prefix: &str, end: &str) -> Result<&'a str> {
+    let s = input
+        .trim_start()
+        .strip_prefix(prefix)
+        .context("invalid Qwen4 tool tag")?;
+    let (value, rest) = s.split_once(end).context("unfinished Qwen4 tool call")?;
+    *input = rest;
+    Ok(value.trim())
+}
 
-// The engine owns its native worker. Rust moves ownership but serializes calls
-// to the native chat handler through the mutex in LocalInference.
-unsafe impl Send for Engine {}
+fn completion(g: Generation, turn: usize) -> Result<Value> {
+    let (text, mut rest) = g
+        .text
+        .split_at(g.text.find("<tool_call>").unwrap_or(g.text.len()));
+    let mut calls = Vec::new();
+    while !rest.trim().is_empty() {
+        let mut block = take(&mut rest, "<tool_call>", "</tool_call>")?;
+        let name = take(&mut block, "<function=", ">")?;
+        ensure!(!name.is_empty(), "missing function name");
+        let mut args = json!({});
+        while block.trim_start().starts_with("<parameter=") {
+            let key = take(&mut block, "<parameter=", ">")?;
+            let value = take(&mut block, "", "</parameter>")?;
+            ensure!(args.get(key).is_none(), "duplicate parameter {key}");
+            args[key] = serde_json::from_str(value).unwrap_or_else(|_| Value::from(value));
+        }
+        ensure!(
+            block.trim() == "</function>",
+            "invalid function closing tag"
+        );
+        calls.push(json!({"type":"function","id":format!("call_{turn}_{}",calls.len()),"function":{"name":name,"arguments":args.to_string()}}));
+    }
+    let mut message = json!({"role":"assistant","content":text.trim()});
+    let reason = if !calls.is_empty() {
+        message["tool_calls"] = calls.into();
+        "tool_calls"
+    } else if g.stopped {
+        "stop"
+    } else {
+        "length"
+    };
+    Ok(
+        json!({"id":format!("chatcmpl-{turn}"),"object":"chat.completion","created":0,"model":"Qwen4-35B-A3B",
+        "choices":[{"index":0,"message":message,"finish_reason":reason}],
+        "usage":{"prompt_tokens":g.input_tokens,"completion_tokens":g.output_tokens,"total_tokens":g.input_tokens+g.output_tokens}}),
+    )
+}
 
 impl Engine {
-    fn load(path: &Path, context_size: i32, gpu_layers: i32) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            path.is_file(),
-            "fichier GGUF introuvable : {}",
-            path.display()
-        );
-        let path = CString::new(path.as_os_str().as_encoded_bytes())?;
-        let mut error = null_mut();
-        let model = unsafe { rig_llama_load(path.as_ptr(), context_size, gpu_layers, &mut error) };
-        if let Some(model) = NonNull::new(model) {
-            return Ok(Self(model));
+    fn complete(&self, body: &[u8]) -> Result<(StatusCode, Bytes)> {
+        let req: Value = serde_json::from_slice(body)?;
+        let messages = req["messages"].as_array().context("missing messages")?;
+        let turn = messages.len();
+        if let Some(result) = messages.last().filter(|m| m["role"] == "tool") {
+            tracing::debug!(content=%result["content"], "tool result passed to model");
         }
-
-        let error = NativeResult::new(error)?;
-        Err(anyhow!("{}", String::from_utf8_lossy(error.bytes())))
-    }
-
-    fn complete(&mut self, body: &[u8]) -> anyhow::Result<(StatusCode, Bytes)> {
-        let response = unsafe { rig_llama_complete(self.0.as_ptr(), body.as_ptr(), body.len()) };
-        let response = NativeResult::new(response)?;
-        let status = unsafe { rig_llama_result_status(response.0.as_ptr()) };
-        Ok((
-            StatusCode::from_u16(u16::try_from(status)?)?,
-            Bytes::copy_from_slice(response.bytes()),
-        ))
+        let g = self.model.generate(req, self.context, self.limit)?;
+        let reply = completion(g, turn)?;
+        Ok((StatusCode::OK, serde_json::to_vec(&reply)?.into()))
     }
 }
 
-impl Drop for Engine {
-    fn drop(&mut self) {
-        unsafe { rig_llama_free(self.0.as_ptr()) };
-    }
-}
-
-struct NativeResult(NonNull<c_void>);
-
-impl NativeResult {
-    fn new(result: *mut c_void) -> anyhow::Result<Self> {
-        NonNull::new(result)
-            .map(Self)
-            .context("résultat llama.cpp absent")
-    }
-
-    fn bytes(&self) -> &[u8] {
-        let mut length = 0;
-        let data = unsafe { rig_llama_result_data(self.0.as_ptr(), &mut length) };
-        // The native string is owned by this result and is never mutated.
-        unsafe { std::slice::from_raw_parts(data, length) }
-    }
-}
-
-impl Drop for NativeResult {
-    fn drop(&mut self) {
-        unsafe { rig_llama_result_free(self.0.as_ptr()) };
-    }
-}
-
-/// Passes Rig's llama.cpp JSON directly to the embedded engine in memory.
 pub struct LocalInference(Arc<Mutex<Engine>>);
-
 impl LocalInference {
-    pub fn load(config: &Config) -> anyhow::Result<Self> {
-        let engine = Engine::load(&config.model_path, config.context_size, config.gpu_layers)?;
+    pub fn load(config: &Config) -> Result<Self> {
+        let engine = Engine {
+            model: Model::metal(&config.model_path)?,
+            context: config.context_size,
+            limit: config.max_tokens,
+        };
         Ok(Self(Arc::new(Mutex::new(engine))))
     }
 }
@@ -112,7 +102,7 @@ impl HttpClientExt for LocalInference {
             }
 
             let body = request.into_body();
-            let mut engine = engine.lock_owned().await;
+            let engine = engine.lock_owned().await;
             let (status, body) = tokio::task::spawn_blocking(move || engine.complete(&body))
                 .await
                 .map_err(Error::permanent)?
@@ -142,5 +132,39 @@ impl HttpClientExt for LocalInference {
         Err(Error::permanent(
             "le streaming n'est pas activé pour l'inférence locale",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn reply(text: &str) -> Result<Value> {
+        completion(
+            Generation {
+                text: text.into(),
+                input_tokens: 7,
+                output_tokens: 5,
+                stopped: true,
+            },
+            2,
+        )
+    }
+    #[test]
+    fn tool_call_and_usage() -> Result<()> {
+        let doc = reply(
+            "<tool_call>\n<function=add>\n<parameter=a>\n17\n</parameter>\n<parameter=b>\n25\n</parameter>\n</function>\n</tool_call>",
+        )?;
+        let choice = &doc["choices"][0];
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        let f = &choice["message"]["tool_calls"][0]["function"];
+        assert_eq!(f["name"], "add");
+        assert_eq!(
+            serde_json::from_str::<Value>(f["arguments"].as_str().unwrap())?,
+            json!({"a":17,"b":25})
+        );
+        assert_eq!(doc["usage"]["total_tokens"], 12);
+        assert_eq!(reply("42")?["choices"][0]["finish_reason"], "stop");
+        assert!(reply("<tool_call><function=add>").is_err());
+        Ok(())
     }
 }

@@ -14,3 +14,8 @@ thiserror = "2.0"
 tokio = { version = "1.49", features = ["macros", "rt-multi-thread", "signal", "sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+qwen4-candle = { path = "crates/qwen4-candle", features = ["metal"] }
+
+[workspace]
+members = ["crates/qwen4-candle"]
+resolver = "3"

@@ -12,8 +12,8 @@ pub struct Config {
     /// Adresse TCP sur laquelle le serveur HTTP écoute (ex. `127.0.0.1:3000`).
     pub bind_address: String,
     pub model_path: PathBuf,
-    pub context_size: i32,
-    pub gpu_layers: i32,
+    pub context_size: usize,
+    pub max_tokens: usize,
     /// Prompt système de l'agent.
     pub preamble: String,
     /// Nombre maximum de tours modèle/outils par requête.
@@ -23,26 +23,21 @@ pub struct Config {
 impl Config {
     pub fn from_env() -> Result<Self, AppError> {
         let max_turns = env_or("AGENT_MAX_TURNS", "10");
-        let model_path = env::var_os("LLAMACPP_MODEL_PATH")
-            .filter(|value| !value.is_empty())
+        let model_path = ["QWEN4_MODEL_PATH", "LLAMACPP_MODEL_PATH"]
+            .into_iter()
+            .filter_map(env::var_os)
+            .find(|p| !p.is_empty())
             .ok_or_else(|| {
-                AppError::Config(
-                    "définissez LLAMACPP_MODEL_PATH vers un GGUF local dans l’environnement ou dans le .env du répertoire de lancement".into(),
-                )
+                AppError::Config("définissez QWEN4_MODEL_PATH vers le premier shard GGUF".into())
             })?;
-        let gpu_layers = match env_or("LLAMACPP_GPU_LAYERS", "auto").as_str() {
-            "auto" => -1,
-            "all" => -2,
-            value => positive_integer("LLAMACPP_GPU_LAYERS", value)?,
-        };
         Ok(Self {
             bind_address: env_or("BIND_ADDRESS", "127.0.0.1:3000"),
             model_path: model_path.into(),
             context_size: positive_integer(
-                "LLAMACPP_CONTEXT_SIZE",
-                &env_or("LLAMACPP_CONTEXT_SIZE", "4096"),
+                "QWEN4_CONTEXT_SIZE",
+                &env_or("QWEN4_CONTEXT_SIZE", "4096"),
             )?,
-            gpu_layers,
+            max_tokens: positive_integer("QWEN4_MAX_TOKENS", &env_or("QWEN4_MAX_TOKENS", "512"))?,
             preamble: env_or("AGENT_PREAMBLE", DEFAULT_PREAMBLE),
             max_turns: max_turns.parse().map_err(|_| {
                 AppError::Config(format!(
@@ -62,8 +57,8 @@ fn env_or(key: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
-fn positive_integer(key: &str, value: &str) -> Result<i32, AppError> {
-    match value.parse::<i32>() {
+fn positive_integer(key: &str, value: &str) -> Result<usize, AppError> {
+    match value.parse::<usize>() {
         Ok(number) if number > 0 => Ok(number),
         _ => Err(AppError::Config(format!(
             "{key} attend un entier positif, reçu : {value:?}"

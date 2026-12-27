@@ -33,7 +33,7 @@ env:
 run: api
 
 api: env
-	cargo run
+	cargo run --release -p rig-agent-api
 
 call:
 	@curl --fail-with-body --silent --show-error \
@@ -48,16 +48,16 @@ release:
 	cargo build --release
 
 test:
-	cargo test
+	cargo test --workspace
 
 lint:
-	cargo clippy --all-targets
+	cargo clippy --workspace --all-targets
 
 fmt:
-	cargo fmt
+	cargo fmt --all
 
 fmt-check:
-	cargo fmt -- --check
+	cargo fmt --all -- --check
 
 clean:
 	cargo clean

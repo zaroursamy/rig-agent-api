@@ -1,4 +1,4 @@
-use rig::providers::openai::{OpenAIConfig, wire::LLAMACPP};
+use rig::providers::openai::{OpenAIConfig, wire::OPENAI};
 use rig::{Agent, AgentBuilder};
 
 use crate::config::Config;
@@ -10,7 +10,7 @@ use crate::tools::adder::Adder;
 pub fn build(config: &Config) -> Result<Agent, AppError> {
     let inference =
         LocalInference::load(config).map_err(|error| AppError::Config(format!("{error:#}")))?;
-    let mut provider = OpenAIConfig::with_key(&LLAMACPP, "");
+    let mut provider = OpenAIConfig::with_key(&OPENAI, "");
     provider.base_url = "http://inference.invalid/v1".into();
     let model = provider.connect(inference).chat("local");
 

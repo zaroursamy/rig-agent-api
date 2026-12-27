@@ -1,0 +1,486 @@
+use crate::{
+    Chat, Checkpoint,
+    weights::{Fields, Weight, number},
+};
+use anyhow::{Context, Result, ensure};
+use candle_core::{DType, Device, Module, Tensor as T, quantized::QMatMul};
+use candle_nn::ops::{sigmoid, softmax};
+use std::collections::HashMap;
+
+#[derive(Default)]
+struct Layer(HashMap<String, Vec<QMatMul>>);
+
+#[derive(Default)]
+struct Cache {
+    conv: Vec<T>,
+    state: Option<T>,
+    keys: Option<T>,
+    values: Option<T>,
+    pools: Option<T>,
+    tail: Vec<T>,
+}
+
+struct Sequence {
+    layers: [Cache; 40],
+    ple: Vec<T>,
+    tokens: Vec<u32>,
+}
+
+pub struct Model {
+    device: Device,
+    layers: Vec<Layer>,
+    head: Layer,
+    embedding: Weight,
+    ple: Weight,
+    mult: Vec<u64>,
+    offsets: Vec<u64>,
+    sizes: Vec<u64>,
+    chat: Chat,
+}
+
+pub struct Generation {
+    pub text: String,
+    pub input_tokens: usize,
+    pub output_tokens: usize,
+    pub stopped: bool,
+}
+
+fn rms(x: &T, w: &T) -> Result<T> {
+    let scale = (x.sqr()?.mean_keepdim(1)? + 1e-6)?.sqrt()?;
+    Ok(x.broadcast_div(&scale)?.broadcast_mul(w)?)
+}
+
+fn conv(history: &mut Vec<T>, x: T, w: &T, dilation: usize) -> Result<T> {
+    if history.len() == 3 * dilation + 1 {
+        history.remove(0);
+    }
+    history.push(x.reshape((8192, 1))?);
+    let mut out = T::zeros((8192, 1), DType::F32, w.device())?;
+    for (i, t) in history.iter().rev().step_by(dilation).enumerate() {
+        out = (out + (t * w.narrow(1, 3 - i, 1)?)?)?;
+    }
+    Ok(out.silu()?)
+}
+
+fn top(scores: &[f32], n: usize) -> Vec<usize> {
+    let mut ids: Vec<_> = (0..scores.len()).collect();
+    ids.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+    ids.truncate(n);
+    ids
+}
+
+fn rope(x: T, pos: usize) -> Result<T> {
+    let (_, width) = x.dims2()?;
+    let theta: Vec<_> = (0..32)
+        .map(|i| pos as f32 / 1e7f32.powf(i as f32 / 32.))
+        .collect();
+    let s = T::from_vec(theta.iter().map(|t| t.sin()).collect(), (1, 32), x.device())?;
+    let c = T::from_vec(theta.iter().map(|t| t.cos()).collect(), (1, 32), x.device())?;
+    let a = x.narrow(1, 0, 32)?;
+    let b = x.narrow(1, 32, 32)?;
+    Ok(T::cat(
+        &[
+            (a.broadcast_mul(&c)? - b.broadcast_mul(&s)?)?,
+            (b.broadcast_mul(&c)? + a.broadcast_mul(&s)?)?,
+            x.narrow(1, 64, width - 64)?,
+        ],
+        1,
+    )?)
+}
+
+fn append(cache: &mut Option<T>, x: T, axis: usize) -> Result<&T> {
+    let next = if let Some(prev) = cache.as_ref() {
+        T::cat(&[prev, &x], axis)?
+    } else {
+        x
+    };
+    Ok(cache.insert(next))
+}
+
+impl Layer {
+    fn w(&self, name: &str) -> &T {
+        match &self.0[name][0] {
+            QMatMul::Tensor(t) => t,
+            _ => unreachable!(),
+        }
+    }
+    fn mm(&self, name: &str, x: &T) -> Result<T> {
+        self.0[name][0]
+            .forward(x)
+            .with_context(|| format!("project {name}"))
+    }
+    fn norm(&self, name: &str, x: &T) -> Result<T> {
+        rms(x, &self.w(name).reshape(x.dims())?)
+    }
+    fn mix(&self, name: &str, x: &T) -> Result<(T, Option<T>)> {
+        let xn = self.norm(&format!("{name}_norm"), x)?.reshape((1, 8192))?;
+        let head = name == "output_hc";
+        let down = if head { "down" } else { "down_inject" };
+        let lo = (self.mm(&format!("{name}_{down}"), &xn)? * 0.25)?;
+        let gate = self.mm(&format!("{name}_up"), &lo.narrow(1, 0, 256)?.silu()?)?;
+        let mixed = (xn * sigmoid(&gate)?)?
+            .reshape((4, 2048))?
+            .mean_keepdim(0)?;
+        let inject = if head {
+            None
+        } else {
+            Some((sigmoid(&lo.narrow(1, 256, 4)?)? * 2.)?.reshape((4, 1))?)
+        };
+        Ok((mixed, inject))
+    }
+    fn ple(&self, x: &T, emb: &T, history: &mut Vec<T>) -> Result<T> {
+        let key = self.norm(
+            "ple_norm_key",
+            &self.mm("ple_key", emb)?.reshape((4, 2048))?,
+        )?;
+        let query = self.norm("ple_norm_query", x)?;
+        let score = ((key * query)?.sum_keepdim(1)? / 2048f64.sqrt())?;
+        let gate = sigmoid(&(score.sign()? * score.abs()?.maximum(1e-6f32)?.sqrt()?)?)?;
+        let gated = gate.broadcast_mul(&self.mm("ple_value", emb)?)?;
+        let z = self.norm("ple_norm_conv", &gated)?;
+        let y = conv(history, z, self.w("ple_conv1d"), 3)?.reshape((4, 2048))?;
+        Ok((x + (gated + y)?)?)
+    }
+    fn delta(&self, x: &T, c: &mut Cache) -> Result<T> {
+        let qkvz = self.mm("attn_qkv_gate", x)?;
+        let ba = self.mm("ssm_beta_alpha", x)?.flatten_all()?;
+        let beta = sigmoid(&ba.narrow(0, 0, 32)?)?.reshape((32, 1))?;
+        let a = (ba.narrow(0, 32, 32)? + self.w("ssm_dt.bias"))?;
+        let sp = (a.relu()? + (a.abs()?.neg()?.exp()? + 1.)?.log()?)?;
+        let decay = (sp * self.w("ssm_a"))?.exp()?.reshape((32, 1, 1))?;
+        let qkv = conv(
+            &mut c.conv,
+            qkvz.narrow(1, 0, 8192)?,
+            self.w("ssm_conv1d"),
+            1,
+        )?
+        .flatten_all()?;
+        // GGUF V heads were permuted into tiled order during conversion.
+        let heads = |start| -> Result<T> {
+            let t = qkv.narrow(0, start, 2048)?.reshape((16, 128))?;
+            let n = (t.sqr()?.sum_keepdim(1)? + 1e-6)?.sqrt()?;
+            Ok(t.broadcast_div(&n)?.repeat((2, 1))?.unsqueeze(2)?)
+        };
+        let q = (heads(0)? / 128f64.sqrt())?;
+        let k = heads(2048)?;
+        let v = qkv.narrow(0, 4096, 4096)?.reshape((32, 128))?;
+        let state = match &c.state {
+            Some(s) => s.broadcast_mul(&decay)?,
+            None => T::zeros((32, 128, 128), DType::F32, x.device())?,
+        };
+        let read = |s: &T, h: &T| s.broadcast_mul(h)?.sum(1);
+        let diff = (v - read(&state, &k)?)?.broadcast_mul(&beta)?;
+        let next = (state + k.broadcast_mul(&diff.unsqueeze(1)?)?)?;
+        let out = read(&next, &q)?;
+        c.state = Some(next);
+        let norm = rms(&out, self.w("ssm_norm"))?.reshape((1, 4096))?;
+        self.mm("ssm_out", &(norm * sigmoid(&qkvz.narrow(1, 8192, 4096)?)?)?)
+    }
+    fn select(&self, x: &T, c: &mut Cache, pos: usize) -> Result<Option<T>> {
+        c.tail.push(self.mm("indexer.k_proj", x)?);
+        if c.tail.len() == 4 {
+            let pool = T::cat(&c.tail, 0)?.mean_keepdim(0)?;
+            let k = rope(rms(&pool, self.w("indexer.k_norm"))?, pos - 3)?;
+            append(&mut c.pools, k, 0)?;
+            c.tail.clear();
+        }
+        // All complete groups and the causal tail fit until group 513.
+        if (pos + 1) / 4 <= 512 {
+            return Ok(None);
+        }
+        let q = rope(
+            rms(
+                &self.mm("indexer.q_proj", x)?.reshape((4, 128))?,
+                self.w("indexer.q_norm"),
+            )?,
+            pos,
+        )?;
+        let scores = q
+            .matmul(&c.pools.as_ref().unwrap().t()?)?
+            .relu()?
+            .sum(0)?
+            .to_vec1::<f32>()?;
+        let rows = selected_rows(&scores, pos);
+        Ok(Some(T::new(rows.as_slice(), x.device())?))
+    }
+    fn attention(&self, x: &T, c: &mut Cache, pos: usize) -> Result<T> {
+        let selection = self.select(x, c, pos)?;
+        let qg = self.mm("attn_q", x)?.reshape((16, 512))?;
+        let q =
+            rope(rms(&qg.narrow(1, 0, 256)?, self.w("attn_q_norm"))?, pos)?.reshape((2, 8, 256))?;
+        let k = rope(
+            rms(
+                &self.mm("attn_k", x)?.reshape((2, 256))?,
+                self.w("attn_k_norm"),
+            )?,
+            pos,
+        )?;
+        let v = self.mm("attn_v", x)?;
+        let update = |cache: &mut Option<T>, new: T| -> Result<T> {
+            let all = append(cache, new.reshape((2, 1, 256))?, 1)?;
+            Ok(match &selection {
+                Some(ids) => all.index_select(ids, 1)?,
+                None => all.clone(),
+            })
+        };
+        let keys = update(&mut c.keys, k)?;
+        let values = update(&mut c.values, v)?;
+        let scores = (q.matmul(&keys.transpose(1, 2)?)? / 16.)?;
+        let out = softmax(&scores, 2)?.matmul(&values)?.reshape((16, 256))?;
+        let gated = (out * sigmoid(&qg.narrow(1, 256, 256)?.contiguous()?)?)?;
+        self.mm("attn_output", &gated.reshape((1, 4096))?)
+    }
+    fn moe(&self, x: &T) -> Result<T> {
+        let scores = self
+            .mm("ffn_gate_inp", x)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let ids = top(&scores, 8);
+        let weights: Vec<_> = ids
+            .iter()
+            .map(|&i| (scores[i] - scores[ids[0]]).exp())
+            .collect();
+        let sum = weights.iter().sum::<f32>();
+        let expert = |suffix: &str, i: usize| -> Result<T> {
+            let mat = |name: &str, t: &T| self.0[&format!("ffn_{name}_{suffix}")][i].forward(t);
+            let mid = (mat("gate", x)?.silu()? * mat("up", x)?)?;
+            Ok(mat("down", &mid)?)
+        };
+        let gate =
+            sigmoid(&(x * self.w("ffn_gate_inp_shexp").reshape((1, 2048))?)?.sum_keepdim(1)?)?;
+        let mut y = expert("shexp", 0)?.broadcast_mul(&gate)?;
+        for (i, w) in ids.into_iter().zip(weights) {
+            y = (y + (expert("exps", i)? * (w / sum) as f64)?)?;
+        }
+        Ok(y)
+    }
+}
+
+impl Model {
+    pub fn load(mut cp: Checkpoint, device: Device) -> Result<Self> {
+        let chat = cp.chat()?;
+        let field = |key: &str| {
+            cp.metadata
+                .field(&format!("qwen4exp.ple.{key}"))?
+                .to_vec()?
+                .iter()
+                .map(number)
+                .collect::<Result<Vec<_>>>()
+        };
+        let mult = field("layer_multipliers")?;
+        let offsets = field("head_offsets")?;
+        let sizes = field("head_vocab_sizes")?;
+        let embedding = cp.tensors.remove("token_embd.weight").unwrap();
+        let ple = cp.tensors.remove("per_layer_token_embd.weight").unwrap();
+        let mut layers: Vec<_> = (0..40).map(|_| Layer::default()).collect();
+        let mut head = Layer::default();
+        for (name, w) in cp.tensors {
+            let key = name.strip_suffix(".weight").unwrap_or(&name);
+            let (layer, key) = if let Some(s) = key.strip_prefix("blk.") {
+                let (i, k) = s.split_once('.').unwrap();
+                (&mut layers[i.parse::<usize>()?], k)
+            } else {
+                (&mut head, key)
+            };
+            layer.0.insert(
+                key.to_owned(),
+                w.load(&device).with_context(|| format!("loading {name}"))?,
+            );
+        }
+        Ok(Self {
+            device,
+            layers,
+            head,
+            embedding,
+            ple,
+            mult,
+            offsets,
+            sizes,
+            chat,
+        })
+    }
+    fn ngrams(&self, tokens: &[u32]) -> Result<T> {
+        let mut ids = tokens.iter().rev().copied();
+        let mut hash = ids.next().unwrap() as u64 * self.mult[0];
+        let mut cut = false;
+        let mut rows = Vec::with_capacity(2048);
+        for n in 1..=2 {
+            let id = ids.next().unwrap_or(248044);
+            cut |= id == 248044;
+            hash ^= (if cut { 248044 } else { id } as u64) * self.mult[n];
+            for i in (n - 1) * 8..n * 8 {
+                rows.extend(
+                    self.ple
+                        .row((self.offsets[i] + hash % self.sizes[i]) as usize)?,
+                );
+            }
+        }
+        Ok(T::from_vec(rows, (1, 2048), &self.device)?)
+    }
+    fn step(&self, s: &mut Sequence, id: u32, output: bool) -> Result<Option<T>> {
+        let pos = s.tokens.len();
+        let mut x = T::from_vec(self.embedding.row(id as usize)?, (1, 2048), &self.device)?
+            .repeat((4, 1))?;
+        s.tokens.push(id);
+        for (i, (l, c)) in self.layers.iter().zip(&mut s.layers).enumerate() {
+            if i == 1 {
+                x = l
+                    .ple(&x, &self.ngrams(&s.tokens)?, &mut s.ple)
+                    .context("PLE")?;
+            }
+            let (z, w) = l.mix("hc_attn", &x)?;
+            let y = if i % 4 == 3 {
+                l.attention(&z, c, pos).context("QSA")?
+            } else {
+                l.delta(&z, c).context("GDN")?
+            };
+            x = (x + w.unwrap().broadcast_mul(&y)?)?;
+            let (z, w) = l.mix("hc_ffn", &x)?;
+            x = (x + w.unwrap().broadcast_mul(&l.moe(&z)?)?)?;
+        }
+        if !output {
+            return Ok(None);
+        }
+        let (y, _) = self.head.mix("output_hc", &x)?;
+        Ok(Some(self.head.mm("output", &y)?.flatten_all()?))
+    }
+    pub fn logits(&self, ids: &[u32]) -> Result<Vec<Vec<f32>>> {
+        let mut s = Sequence::default();
+        ids.iter()
+            .map(|&id| Ok(self.step(&mut s, id, true)?.unwrap().to_vec1()?))
+            .collect()
+    }
+    pub fn generate(
+        &self,
+        request: serde_json::Value,
+        context: usize,
+        limit: usize,
+    ) -> Result<Generation> {
+        let ids = self.chat.encode(&self.chat.render(request)?)?;
+        ensure!(
+            !ids.is_empty() && ids.len() < context && limit > 0,
+            "prompt {} tokens, context {context}, output limit {limit}",
+            ids.len()
+        );
+        let mut s = Sequence::default();
+        for &id in &ids[..ids.len() - 1] {
+            self.step(&mut s, id, false)?;
+        }
+        let mut id = *ids.last().unwrap();
+        let mut out = vec![];
+        let mut stopped = false;
+        for _ in 0..limit.min(context - ids.len()) {
+            id = self
+                .step(&mut s, id, true)?
+                .unwrap()
+                .argmax(0)?
+                .to_scalar::<u32>()?;
+            if matches!(id, 248044 | 248046 | 248063..=248065) {
+                stopped = true;
+                break;
+            }
+            out.push(id);
+        }
+        Ok(Generation {
+            text: self.chat.decode(&out)?,
+            input_tokens: ids.len(),
+            output_tokens: out.len() + usize::from(stopped),
+            stopped,
+        })
+    }
+}
+impl Default for Sequence {
+    fn default() -> Self {
+        Self {
+            layers: std::array::from_fn(|_| Cache::default()),
+            ple: vec![],
+            tokens: vec![],
+        }
+    }
+}
+impl Model {
+    #[cfg(feature = "metal")]
+    pub fn metal_bytes(&self) -> Result<usize> {
+        Ok(self
+            .device
+            .as_metal_device()?
+            .device()
+            .current_allocated_size())
+    }
+    pub fn metal(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        let cp = Checkpoint::open(path)?;
+        Self::load(cp, Device::new_metal(0)?)
+    }
+}
+
+fn selected_rows(scores: &[f32], pos: usize) -> Vec<u32> {
+    let mut ids = top(scores, 512);
+    ids.sort_unstable();
+    ids.into_iter()
+        .flat_map(|i| 4 * i..4 * i + 4)
+        .chain((pos + 1) / 4 * 4..pos + 1)
+        .map(|i| i as u32)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sparse_selection_keeps_tail_and_drops_lowest_pool() {
+        let scores: Vec<_> = (0..513).map(|x| x as f32).collect();
+        assert_eq!(selected_rows(&scores, 2054), (4..=2054).collect::<Vec<_>>());
+    }
+    #[test]
+    fn partial_rotary_preserves_suffix() -> Result<()> {
+        let x = T::ones((2, 256), DType::F32, &Device::Cpu)?;
+        let y = rope(x, 1)?.to_vec2::<f32>()?;
+        assert!((y[0][0] - (1f32.cos() - 1f32.sin())).abs() < 1e-6);
+        assert_eq!(&y[1][64..], &[1.; 192]);
+        Ok(())
+    }
+    #[test]
+    fn dilated_ple_reads_three_steps_back() -> Result<()> {
+        let d = &Device::Cpu;
+        let mut h = vec![];
+        let w = T::new(&[[0f32, 0., 1., 0.]], d)?.repeat((8192, 1))?;
+        for i in 0..11 {
+            let x = T::full(i as f32, (8192, 1), d)?;
+            let y = conv(&mut h, x, &w, 3)?.to_vec2::<f32>()?[0][0];
+            let z = (i - 3).max(0) as f32;
+            assert!((y - z / (1. + (-z).exp())).abs() < 1e-5);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "metal"))]
+#[test]
+#[ignore = "requires local GGUF and Metal"]
+fn sparse_attention_with_full_cache() -> Result<()> {
+    let cp = Checkpoint::open(std::env::var("QWEN4_MODEL_PATH")?)?;
+    let d = Device::new_metal(0)?;
+    let mut layer = Layer::default();
+    for (name, w) in cp.tensors {
+        if let Some(k) = name.strip_prefix("blk.3.")
+            && (k.starts_with("attn_") || k.starts_with("indexer."))
+        {
+            layer
+                .0
+                .insert(k.trim_end_matches(".weight").to_string(), w.load(&d)?);
+        }
+    }
+    // Begin with 513 complete groups, then append one unpooled token.
+    let mut cache = Cache {
+        keys: Some(T::zeros((2, 2052, 256), DType::F32, &d)?),
+        values: Some(T::ones((2, 2052, 256), DType::F32, &d)?),
+        pools: Some(T::zeros((513, 128), DType::F32, &d)?),
+        ..Default::default()
+    };
+    let x = T::ones((1, 2048), DType::F32, &d)?;
+    let y = layer.attention(&x, &mut cache, 2052)?;
+    assert_eq!(y.dims(), [1, 2048]);
+    let v = y.flatten_all()?.to_vec1::<f32>()?;
+    assert!(v.iter().all(|n| n.is_finite()) && v.iter().any(|n| *n != 0.));
+    Ok(())
+}

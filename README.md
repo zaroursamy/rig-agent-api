@@ -1,6 +1,6 @@
 # rig-agent-api
 
-API HTTP Axum avec un agent Rig 0.47 et un moteur llama.cpp embarqué.
+API HTTP Axum avec un agent Rig 0.47 et Qwen4-35B-A3B embarqué via Candle.
 L’inférence utilise Metal sur Apple Silicon. Le modèle GGUF est chargé au démarrage.
 
 ## Structure
@@ -12,7 +12,7 @@ src/
 ├── error.rs       # AppError → réponses HTTP (thiserror + IntoResponse)
 ├── state.rs       # AppState partagé (l'agent rig, construit au boot)
 ├── agent.rs       # construction de l’agent et enregistrement des outils
-├── inference.rs   # transport Rig en mémoire vers le moteur natif
+├── inference.rs   # transport Rig en mémoire vers le moteur Candle
 ├── tools/
 │   └── adder.rs   # outil d'exemple : gabarit pour vos prochains tools
 └── api/
@@ -23,30 +23,40 @@ src/
 
 ## Démarrage sur Apple Silicon
 
-La compilation demande Rust, CMake 3.24 ou plus et les outils Xcode
-(`xcode-select --install`). CMake récupère les sources de llama.cpp v1.1.1 au
-premier build et les lie statiquement. Pour utiliser une copie locale de cette
-version, passez son chemin via `LLAMACPP_SOURCE_DIR` lors de la compilation.
+Installez Rust stable et les outils de ligne de commande Xcode. Conservez les trois
+shards Q4_K_M dans un même répertoire hors du dépôt. Le binaire contient le moteur
+et utilise le GPU Metal 0. La compilation et le démarrage se font avec Cargo seul.
 
 ```sh
-cargo build --release
-LLAMACPP_MODEL_PATH=/chemin/vers/modele.gguf ./target/release/rig-agent-api
+export QWEN4_MODEL_PATH=/chemin/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+cargo build --locked --release -p rig-agent-api
+./target/release/rig-agent-api
 ```
 
-Vous pouvez aussi définir `LLAMACPP_MODEL_PATH` dans `.env` et lancer `make run`.
-Pour un GGUF découpé, indiquez le premier segment et gardez les suivants dans
-le même dossier. L’API écoute sur `BIND_ADDRESS` (`127.0.0.1:3000` par défaut).
+Avec un fichier `.env`, utilisez `make run`. Le serveur écoute par défaut sur
+`127.0.0.1:3000`. La sonde devient disponible après chargement du modèle.
 
-`LLAMACPP_GPU_LAYERS` vaut `auto` par défaut. Utilisez `all` si le modèle et son
-contexte tiennent en mémoire GPU, ou un entier positif pour régler le nombre de
-couches transférées. `LLAMACPP_CONTEXT_SIZE` vaut `4096` par défaut. Les logs
-llama.cpp affichent la taille des poids transférés au GPU.
+| Variable | Valeur par défaut et migration |
+| --- | --- |
+| `QWEN4_MODEL_PATH` | Premier shard obligatoire. Repli sur `LLAMACPP_MODEL_PATH` existant |
+| `QWEN4_CONTEXT_SIZE` | 4096 tokens par appel, entrée et sortie comprises. Remplace `LLAMACPP_CONTEXT_SIZE` |
+| `QWEN4_MAX_TOKENS` | 512 tokens générés au plus par appel |
+| `AGENT_MAX_TURNS` | 10 appels au modèle par requête, dont la réponse finale |
+| `AGENT_PREAMBLE` | Consigne système en français |
+| `BIND_ADDRESS` | Adresse et port du serveur HTTP |
+
+Les anciennes options GPU, serveur et sources de llama.cpp sont ignorées.
+Le modèle décode en mode glouton avec réflexion désactivée. Le moteur traite
+le prompt token par token. Chaque appel repart de zéro, y compris au retour
+d’un outil. Un verrou sérialise les inférences exécutées sur des threads bloquants.
+Les requêtes longues peuvent donc prendre plusieurs minutes.
+Le périmètre se limite au texte sans streaming, vision ni MTP.
 
 ## Endpoints
 
 ### `GET /health`
 
-Sonde de vie : `200 ok`.
+Sonde de vie, `200 ok`.
 
 ### `POST /chat`
 
@@ -67,12 +77,124 @@ curl -s http://127.0.0.1:3000/chat \
 }
 ```
 
-L'agent boucle automatiquement : il appelle les outils enregistrés (`add`,
-ici) jusqu'à produire sa réponse finale, dans la limite de `AGENT_MAX_TURNS`.
+Rig exécute les outils enregistrés et réinjecte leurs résultats dans le template. La consommation cumule les appels. Un dépassement de `AGENT_MAX_TURNS` renvoie HTTP 502.
 
 ## Ajouter un outil
 
 1. Créer un module dans `src/tools/` implémentant le trait `rig::tool::Tool`
-   (voir `adder.rs` : `NAME`, `Args`, `Output`, `Error`, `description()`,
+   (voir dans `adder.rs` `NAME`, `Args`, `Output`, `Error`, `description()`,
    `parameters()`, `call()`).
 2. L'enregistrer dans `src/agent.rs` via `AgentBuilder::tool(..)`.
+
+## Vérification
+
+Depuis la racine, avec `QWEN4_MODEL_PATH` exporté dans le shell pour les
+exemples et tests qui lisent les poids. Seul le serveur lit aussi `.env`.
+
+```sh
+cargo test --locked -p qwen4-candle
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+cargo build --locked --release -p qwen4-candle --features metal --examples
+target/release/examples/check "$QWEN4_MODEL_PATH"
+target/release/examples/check "$QWEN4_MODEL_PATH" tool
+cargo test --locked --release -p qwen4-candle --features metal -- --ignored --nocapture --test-threads=1
+cargo build --locked --release -p rig-agent-api
+python3 scripts/smoke.py
+```
+
+Les deux commandes `check` comparent les entrées aux fixtures de l’oracle
+et vérifient le décodage. Elles écrivent le texte rendu sur stdout. Les tests
+Metal répètent une génération de 8 tokens avec un contexte de 64 et exercent
+la sélection QSA avec les projections réelles et un cache synthétique.
+Le test HTTP démarre temporairement le binaire sur le port 39147, vérifie
+`/health`, l’exécution de `add(17,25)`, la transmission du résultat à l’appel
+suivant, la réponse, les compteurs et la limite à un tour.
+
+Pour simuler un shard absent sans toucher aux poids, utilisez un lien isolé.
+
+```sh
+d=$(mktemp -d)
+ln -s "$QWEN4_MODEL_PATH" "$d/first-00001-of-00003.gguf"
+QWEN4_MODEL_PATH="$d/first-00001-of-00003.gguf" target/release/rig-agent-api
+```
+
+L’erreur doit nommer `first-00002-of-00003.gguf`.
+
+### Parité Metal
+
+`scripts/oracle.c` est réservé au développement et ne fait partie d’aucune
+cible Cargo. Pour régénérer les données avec une installation séparée de
+llama.cpp v1.1.1, indiquez son dossier source et le dossier des bibliothèques
+dynamiques compilées. Une fixture de logits existante permet de sauter cette étape.
+
+```sh
+clang -I"$LLAMA_SRC/include" -I"$LLAMA_SRC/ggml/include" scripts/oracle.c \
+  -L"$LLAMA_LIB" -Wl,-rpath,"$LLAMA_LIB" -llama -o /tmp/qwen-oracle
+/tmp/qwen-oracle "$QWEN4_MODEL_PATH" 9707 11 1879 0 > /tmp/qwen.f32
+target/release/examples/check "$QWEN4_MODEL_PATH" | /tmp/qwen-oracle "$QWEN4_MODEL_PATH" | diff crates/qwen4-candle/tests/fixtures/simple.ref -
+target/release/examples/check "$QWEN4_MODEL_PATH" tool | /tmp/qwen-oracle "$QWEN4_MODEL_PATH" | diff crates/qwen4-candle/tests/fixtures/tool.ref -
+```
+
+La commande suivante lit quatre vecteurs successifs de 248 320 float32
+little-endian. Les deux moteurs reçoivent le prompt [9707, 11], puis les
+tokens forcés 1879 et 0 avec le même cache dans chaque moteur, sans sampling.
+
+```sh
+/usr/bin/time -l target/release/examples/parity "$QWEN4_MODEL_PATH" /tmp/qwen.f32
+```
+
+Mesures sur Apple M4 Pro, 48 Gio, snapshot ggml-org
+`3491e7cd686ae33d406931faf76db98fc6cb9c06`. Le test impose le même
+argmax, un écart absolu maximal inférieur à 0,01 et un écart quadratique
+moyen (RMS) inférieur à 0,002. Ces seuils laissent environ un ordre de
+grandeur de marge pour les différences d’arrondi des réductions Metal.
+
+| Position | Max absolu | RMS | Argmax commun |
+| --- | ---: | ---: | ---: |
+| 0 | 0,0008142 | 0,0001610 | 50 |
+| 1 | 0,0007820 | 0,0001500 | 220 |
+| 2 | 0,0007331 | 0,0001344 | 25 |
+| 3 | 0,0005912 | 0,0001169 | 198 |
+
+### Poids et mémoire
+
+Le fichier `crates/qwen4-candle/schema.json` décrit les métadonnées et le
+répertoire attendu. Chaque tableau de tenseur donne le type GGML numérique
+puis les dimensions dans l’ordre Candle. Le premier shard contient uniquement
+les métadonnées, le deuxième 118 tenseurs et le troisième 764.
+
+| Format | Tenseurs | Octets GGUF |
+| --- | ---: | ---: |
+| Q4_K | 120 | 18 119 393 280 |
+| Q8_0 | 304 | 2 775 531 520 |
+| IQ4_NL | 1 | 11 520 258 048 |
+| BF16 | 133 | 380 698 624 |
+| F32 | 324 | 90 952 192 |
+
+Les deux tables d’embeddings restent sur disque. Un token lit 16 lignes
+IQ4_NL de 72 octets et une ligne Q8_0 de 2 176 octets. Les autres matrices
+quantifiées restent compressées. Candle réserve son opération MoE indexée
+à CUDA, donc chaque expert dispose de ses propres matrices Metal. Seuls huit
+experts routés et l’expert partagé participent au calcul de chaque couche.
+Les poids BF16 sont étendus en F32. La plus grande copie temporaire de poids
+est la projection de sortie Q8_0 de 540 344 320 octets.
+
+Le volume théorique résident est de 21 206 929 920 octets. Metal rapporte
+21 207 990 272 octets après chargement et 21 290 106 880 après le test de
+génération. Le pic d’empreinte du processus de parité atteint 21,99 Go.
+Ces mesures portent sur un contexte court. La parité des logits d’un prompt
+dépassant le budget QSA de 2 048 tokens reste à mesurer.
+
+### Audit du binaire
+
+```sh
+cargo tree --locked -p rig-agent-api -e normal,build
+cargo build --release --locked -vv -p rig-agent-api
+otool -L target/release/rig-agent-api
+nm -u target/release/rig-agent-api | grep -E 'llama|__Z|__cxa_'
+```
+
+La dernière commande ne doit afficher aucun symbole. Le binaire utilise les
+frameworks système de macOS et ne charge ni libc++ ni moteur auxiliaire.
