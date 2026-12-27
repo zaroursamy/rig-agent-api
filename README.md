@@ -46,8 +46,12 @@ Avec un fichier `.env`, utilisez `make run`. Le serveur écoute par défaut sur
 | `BIND_ADDRESS` | Adresse et port du serveur HTTP |
 
 Les anciennes options GPU, serveur et sources de llama.cpp sont ignorées.
-Le modèle décode en mode glouton avec réflexion désactivée. Le moteur traite
-le prompt token par token. Il conserve un seul préfixe système en mémoire,
+Le modèle décode en mode glouton avec réflexion désactivée. Sur Metal, le moteur traite
+le prompt par lots de 32 tokens au maximum. Les projections, le routage
+et l’attention dense sont groupés. Les mises à jour récurrentes GDN et la
+sélection des lignes en attention sparse restent séquentielles. Les caches KV
+de Candle sont alloués par blocs de 512 tokens, avec des buffers distincts
+pour chaque requête. Le moteur conserve un seul préfixe système en mémoire,
 outils compris. Si les tokens correspondent exactement, chaque appel reprend
 une copie de cet état. Entre les tours d’une même requête, le moteur reprend
 aussi l’état du tour précédent si tous ses tokens correspondent au début du
@@ -118,6 +122,9 @@ Les deux commandes `check` comparent les entrées aux fixtures de l’oracle
 et vérifient le décodage. Elles écrivent le texte rendu sur stdout. Les tests
 Metal répètent une génération de 8 tokens avec un contexte de 64 et exercent
 la sélection QSA avec les projections réelles et un cache synthétique.
+Pour ne charger que quatre couches, ajouter `--lib` avant `--` à la commande
+de test Metal. Le test compare les logits après 67 tokens traités un par un
+puis par lots, et affiche les durées après synchronisation du GPU.
 Le test HTTP démarre temporairement le binaire sur le port 39147, vérifie
 `/health`, l’exécution de `add(17,25)`, la transmission du résultat à l’appel
 suivant, la réponse, les compteurs et la limite à un tour.

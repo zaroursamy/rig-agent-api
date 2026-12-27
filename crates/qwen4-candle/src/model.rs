@@ -56,7 +56,7 @@ pub struct Model {
 }
 
 // Qwen4 ChatML starts with <|im_start|>system\n ... <|im_end|>.
-// Never retain user messages, tool results or generated tokens.
+// Only this prefix may be retained across requests.
 fn system_prefix(ids: &[u32]) -> &[u32] {
     let mut len = 0;
     while ids[len..].starts_with(&[248045, 8678, 198])
@@ -97,6 +97,34 @@ fn conv(history: &mut Vec<T>, x: T, w: &T, dilation: usize) -> Result<T> {
     Ok(out.silu()?)
 }
 
+// Four causal taps. Retain the last three input rows across chunk boundaries.
+fn conv_batch(history: &mut Vec<T>, x: T, w: &T) -> Result<T> {
+    let n = x.dim(0)?;
+    if n == 1 {
+        return Ok(conv(history, x, w, 1)?.reshape((1, 8192))?);
+    }
+    let mut parts = Vec::new();
+    if history.len() < 3 {
+        parts.push(T::zeros((3 - history.len(), 8192), DType::F32, x.device())?);
+    }
+    for t in history.iter().skip(history.len().saturating_sub(3)) {
+        parts.push(t.reshape((1, 8192))?);
+    }
+    parts.push(x);
+    let all = T::cat(&parts, 0)?;
+    history.clear();
+    for i in n..n + 3 {
+        history.push(all.get(i)?.reshape((8192, 1))?);
+    }
+    let mut y = T::zeros((n, 8192), DType::F32, w.device())?;
+    for i in (0..4).rev() {
+        y = (y + all
+            .narrow(0, i, n)?
+            .broadcast_mul(&w.narrow(1, i, 1)?.t()?)?)?;
+    }
+    Ok(y.silu()?)
+}
+
 fn top(scores: &[f32], n: usize) -> Vec<usize> {
     let mut ids: Vec<_> = (0..scores.len()).collect();
     ids.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
@@ -105,22 +133,34 @@ fn top(scores: &[f32], n: usize) -> Vec<usize> {
 }
 
 fn rope(x: T, pos: usize) -> Result<T> {
-    let (_, width) = x.dims2()?;
-    let theta: Vec<_> = (0..32)
-        .map(|i| pos as f32 / 1e7f32.powf(i as f32 / 32.))
-        .collect();
-    let s = T::from_vec(theta.iter().map(|t| t.sin()).collect(), (1, 32), x.device())?;
-    let c = T::from_vec(theta.iter().map(|t| t.cos()).collect(), (1, 32), x.device())?;
-    let a = x.narrow(1, 0, 32)?;
-    let b = x.narrow(1, 32, 32)?;
+    rotary(x, pos, 1)
+}
+
+fn rotary(x: T, pos: usize, n: usize) -> Result<T> {
+    let (rows, width) = x.dims2()?;
+    let x = x.reshape((n, rows / n, width))?;
+    let mut sin = Vec::with_capacity(n * 32);
+    let mut cos = Vec::with_capacity(n * 32);
+    for p in pos..pos + n {
+        for i in 0..32 {
+            let (s, c) = (p as f32 / 1e7f32.powf(i as f32 / 32.)).sin_cos();
+            sin.push(s);
+            cos.push(c);
+        }
+    }
+    let s = T::from_vec(sin, (n, 1, 32), x.device())?;
+    let c = T::from_vec(cos, (n, 1, 32), x.device())?;
+    let a = x.narrow(2, 0, 32)?;
+    let b = x.narrow(2, 32, 32)?;
     Ok(T::cat(
         &[
             (a.broadcast_mul(&c)? - b.broadcast_mul(&s)?)?,
             (b.broadcast_mul(&c)? + a.broadcast_mul(&s)?)?,
-            x.narrow(1, 64, width - 64)?,
+            x.narrow(2, 64, width - 64)?,
         ],
-        1,
-    )?)
+        2,
+    )?
+    .reshape((rows, width))?)
 }
 
 impl Default for Cache {
@@ -171,18 +211,22 @@ impl Layer {
         rms(x, &self.w(name).reshape(x.dims())?)
     }
     fn mix(&self, name: &str, x: &T) -> Result<(T, Option<T>)> {
-        let xn = self.norm(&format!("{name}_norm"), x)?.reshape((1, 8192))?;
+        let n = x.dim(0)?;
+        let w = self.w(&format!("{name}_norm")).reshape((4, 2048))?;
+        let scale = (x.sqr()?.mean_keepdim(2)? + 1e-6)?.sqrt()?;
+        let xn = x
+            .broadcast_div(&scale)?
+            .broadcast_mul(&w)?
+            .reshape((n, 8192))?;
         let head = name == "output_hc";
         let down = if head { "down" } else { "down_inject" };
         let lo = (self.mm(&format!("{name}_{down}"), &xn)? * 0.25)?;
         let gate = self.mm(&format!("{name}_up"), &lo.narrow(1, 0, 256)?.silu()?)?;
-        let mixed = (xn * sigmoid(&gate)?)?
-            .reshape((4, 2048))?
-            .mean_keepdim(0)?;
+        let mixed = (xn * sigmoid(&gate)?)?.reshape((n, 4, 2048))?.mean(1)?;
         let inject = if head {
             None
         } else {
-            Some((sigmoid(&lo.narrow(1, 256, 4)?)? * 2.)?.reshape((4, 1))?)
+            Some((sigmoid(&lo.narrow(1, 256, 4)?)? * 2.)?.reshape((n, 4, 1))?)
         };
         Ok((mixed, inject))
     }
@@ -200,47 +244,56 @@ impl Layer {
         Ok((x + (gated + y)?)?)
     }
     fn delta(&self, x: &T, c: &mut Cache) -> Result<T> {
+        let n = x.dim(0)?;
         let qkvz = self.mm("attn_qkv_gate", x)?;
-        let ba = self.mm("ssm_beta_alpha", x)?.flatten_all()?;
-        let beta = sigmoid(&ba.narrow(0, 0, 32)?)?.reshape((32, 1))?;
-        let a = (ba.narrow(0, 32, 32)? + self.w("ssm_dt.bias"))?;
+        let ba = self.mm("ssm_beta_alpha", x)?;
+        let beta = sigmoid(&ba.narrow(1, 0, 32)?)?.reshape((n, 32, 1))?;
+        let a = ba.narrow(1, 32, 32)?.broadcast_add(self.w("ssm_dt.bias"))?;
         let sp = (a.relu()? + (a.abs()?.neg()?.exp()? + 1.)?.log()?)?;
-        let decay = (sp * self.w("ssm_a"))?.exp()?.reshape((32, 1, 1))?;
-        let qkv = conv(
+        let decay = sp
+            .broadcast_mul(self.w("ssm_a"))?
+            .exp()?
+            .reshape((n, 32, 1, 1))?;
+        let qkv = conv_batch(
             &mut c.conv,
-            qkvz.narrow(1, 0, 8192)?,
+            qkvz.narrow(1, 0, 8192)?.contiguous()?,
             self.w("ssm_conv1d"),
-            1,
-        )?
-        .flatten_all()?;
+        )?;
         // GGUF V heads were permuted into tiled order during conversion.
         let heads = |start| -> Result<T> {
-            let t = qkv.narrow(0, start, 2048)?.reshape((16, 128))?;
-            let n = (t.sqr()?.sum_keepdim(1)? + 1e-6)?.sqrt()?;
-            Ok(t.broadcast_div(&n)?.repeat((2, 1))?.unsqueeze(2)?)
+            let t = qkv.narrow(1, start, 2048)?.reshape((n, 16, 128))?;
+            let norm = (t.sqr()?.sum_keepdim(2)? + 1e-6)?.sqrt()?;
+            Ok(t.broadcast_div(&norm)?.repeat((1, 2, 1))?.unsqueeze(3)?)
         };
         let q = (heads(0)? / 128f64.sqrt())?;
         let k = heads(2048)?;
-        let v = qkv.narrow(0, 4096, 4096)?.reshape((32, 128))?;
-        let state = match &c.state {
-            Some(s) => s.broadcast_mul(&decay)?,
-            None => T::zeros((32, 128, 128), DType::F32, x.device())?,
-        };
+        let v = qkv.narrow(1, 4096, 4096)?.reshape((n, 32, 128))?;
         let read = |s: &T, h: &T| s.broadcast_mul(h)?.sum(1);
-        let diff = (v - read(&state, &k)?)?.broadcast_mul(&beta)?;
-        let next = (state + k.broadcast_mul(&diff.unsqueeze(1)?)?)?;
-        let out = read(&next, &q)?;
-        c.state = Some(next);
-        let norm = rms(&out, self.w("ssm_norm"))?.reshape((1, 4096))?;
+        let mut rows = Vec::with_capacity(n);
+        for i in 0..n {
+            let state = match &c.state {
+                Some(s) => s.broadcast_mul(&decay.get(i)?)?,
+                None => T::zeros((32, 128, 128), DType::F32, x.device())?,
+            };
+            let key = k.get(i)?;
+            let diff = (v.get(i)? - read(&state, &key)?)?.broadcast_mul(&beta.get(i)?)?;
+            let next = (state + key.broadcast_mul(&diff.unsqueeze(1)?)?)?;
+            rows.push(read(&next, &q.get(i)?)?);
+            c.state = Some(next);
+        }
+        let norm = rms(&T::cat(&rows, 0)?, self.w("ssm_norm"))?.reshape((n, 4096))?;
         self.mm("ssm_out", &(norm * sigmoid(&qkvz.narrow(1, 8192, 4096)?)?)?)
     }
     fn select(&self, x: &T, c: &mut Cache, pos: usize) -> Result<Option<T>> {
-        c.tail.push(self.mm("indexer.k_proj", x)?);
-        if c.tail.len() == 4 {
-            let pool = T::cat(&c.tail, 0)?.mean_keepdim(0)?;
-            let k = rope(rms(&pool, self.w("indexer.k_norm"))?, pos - 3)?;
-            c.pools.append(&k)?;
-            c.tail.clear();
+        let projected = self.mm("indexer.k_proj", x)?;
+        for i in 0..x.dim(0)? {
+            c.tail.push(projected.narrow(0, i, 1)?);
+            if c.tail.len() == 4 {
+                let pool = T::cat(&c.tail, 0)?.mean_keepdim(0)?;
+                let k = rope(rms(&pool, self.w("indexer.k_norm"))?, pos + i - 3)?;
+                c.pools.append(&k)?;
+                c.tail.clear();
+            }
         }
         // All complete groups and the causal tail fit until group 513.
         if (pos + 1) / 4 <= 512 {
@@ -262,20 +315,31 @@ impl Layer {
         Ok(Some(T::new(rows.as_slice(), x.device())?))
     }
     fn attention(&self, x: &T, c: &mut Cache, pos: usize) -> Result<T> {
+        let n = x.dim(0)?;
+        // Once sparse routing is active, each query has its own selected rows.
+        if n > 1 && (pos + n) / 4 > 512 {
+            let mut rows = Vec::with_capacity(n);
+            for j in 0..n {
+                rows.push(self.attention(&x.narrow(0, j, 1)?, c, pos + j)?);
+            }
+            return Ok(T::cat(&rows, 0)?);
+        }
         let selection = self.select(x, c, pos)?;
-        let qg = self.mm("attn_q", x)?.reshape((16, 512))?;
-        let q =
-            rope(rms(&qg.narrow(1, 0, 256)?, self.w("attn_q_norm"))?, pos)?.reshape((2, 8, 256))?;
-        let k = rope(
+        let qg = self.mm("attn_q", x)?.reshape((n * 16, 512))?;
+        let q = rotary(rms(&qg.narrow(1, 0, 256)?, self.w("attn_q_norm"))?, pos, n)?
+            .reshape((n, 2, 8, 256))?
+            .transpose(0, 1)?
+            .reshape((2, n * 8, 256))?;
+        let k = rotary(
             rms(
-                &self.mm("attn_k", x)?.reshape((2, 256))?,
+                &self.mm("attn_k", x)?.reshape((n * 2, 256))?,
                 self.w("attn_k_norm"),
             )?,
             pos,
+            n,
         )?;
-        let v = self.mm("attn_v", x)?;
-        let (keys, values) =
-            c.kv.append(&k.reshape((2, 1, 256))?, &v.reshape((2, 1, 256))?)?;
+        let heads = |t: T| t.reshape((n, 2, 256))?.transpose(0, 1)?.contiguous();
+        let (keys, values) = c.kv.append(&heads(k)?, &heads(self.mm("attn_v", x)?)?)?;
         let (keys, values) = match selection {
             Some(ids) => (
                 keys.contiguous()?.index_select(&ids, 1)?,
@@ -284,9 +348,26 @@ impl Layer {
             None => (keys, values),
         };
         let scores = (q.matmul(&keys.transpose(1, 2)?)? / 16.)?;
-        let out = softmax(&scores, 2)?.matmul(&values)?.reshape((16, 256))?;
+        let scores = if n == 1 {
+            scores
+        } else {
+            let mut mask = vec![0f32; n * (pos + n)];
+            for (i, row) in mask.chunks_exact_mut(pos + n).enumerate() {
+                row[pos + i + 1..].fill(f32::NEG_INFINITY);
+            }
+            let mask = T::from_vec(mask, (n, 1, pos + n), x.device())?;
+            scores
+                .reshape((2, n, 8, pos + n))?
+                .broadcast_add(&mask)?
+                .reshape((2, n * 8, pos + n))?
+        };
+        let out = softmax(&scores, 2)?
+            .matmul(&values)?
+            .reshape((2, n, 8, 256))?
+            .transpose(0, 1)?
+            .reshape((n * 16, 256))?;
         let gated = (out * sigmoid(&qg.narrow(1, 256, 256)?.contiguous()?)?)?;
-        self.mm("attn_output", &gated.reshape((1, 4096))?)
+        self.mm("attn_output", &gated.reshape((n, 4096))?)
     }
     fn moe(&self, x: &T) -> Result<T> {
         let scores = self.mm("ffn_gate_inp", x)?;
@@ -413,16 +494,23 @@ impl Model {
         }
         Ok(T::from_vec(rows, (1, 2048), &self.device)?)
     }
-    fn step(&self, s: &mut Sequence, id: u32, output: bool) -> Result<Option<T>> {
+    fn forward(&self, s: &mut Sequence, ids: &[u32]) -> Result<T> {
         let pos = s.tokens.len();
-        let mut x = T::from_vec(self.embedding.row(id as usize)?, (1, 2048), &self.device)?
-            .repeat((4, 1))?;
-        s.tokens.push(id);
+        let n = ids.len();
+        let mut rows = Vec::with_capacity(n * 2048);
+        for &id in ids {
+            rows.extend(self.embedding.row(id as usize)?);
+        }
+        let mut x = T::from_vec(rows, (n, 1, 2048), &self.device)?.repeat((1, 4, 1))?;
+        s.tokens.extend_from_slice(ids);
         for (i, (l, c)) in self.layers.iter().zip(&mut s.layers).enumerate() {
             if i == 1 {
-                x = l
-                    .ple(&x, &self.ngrams(&s.tokens)?, &mut s.ple)
-                    .context("PLE")?;
+                let mut rows = Vec::with_capacity(n);
+                for j in 0..n {
+                    let emb = self.ngrams(&s.tokens[..=pos + j])?;
+                    rows.push(l.ple(&x.get(j)?, &emb, &mut s.ple).context("PLE")?);
+                }
+                x = T::stack(&rows, 0)?;
             }
             let (z, w) = l.mix("hc_attn", &x)?;
             let y = if i % 4 == 3 {
@@ -430,20 +518,30 @@ impl Model {
             } else {
                 l.delta(&z, c).context("GDN")?
             };
-            x = (x + w.unwrap().broadcast_mul(&y)?)?;
+            x = (x + w.unwrap().broadcast_mul(&y.unsqueeze(1)?)?)?;
             let (z, w) = l.mix("hc_ffn", &x)?;
-            x = (x + w.unwrap().broadcast_mul(&l.moe(&z)?)?)?;
+            x = (x + w.unwrap().broadcast_mul(&l.moe(&z)?.unsqueeze(1)?)?)?;
         }
-        if !output {
-            return Ok(None);
+        Ok(x)
+    }
+
+    fn prefill(&self, s: &mut Sequence, ids: &[u32]) -> Result<()> {
+        let batch = if self.device.is_metal() { 32 } else { 1 };
+        for chunk in ids.chunks(batch) {
+            self.forward(s, chunk)?;
         }
+        Ok(())
+    }
+
+    fn step(&self, s: &mut Sequence, id: u32) -> Result<T> {
+        let x = self.forward(s, &[id])?;
         let (y, _) = self.head.mix("output_hc", &x)?;
-        Ok(Some(self.head.mm("output", &y)?.flatten_all()?))
+        Ok(self.head.mm("output", &y)?.flatten_all()?)
     }
     pub fn logits(&self, ids: &[u32]) -> Result<Vec<Vec<f32>>> {
         let mut s = Sequence::default();
         ids.iter()
-            .map(|&id| Ok(self.step(&mut s, id, true)?.unwrap().to_vec1()?))
+            .map(|&id| Ok(self.step(&mut s, id)?.to_vec1()?))
             .collect()
     }
     pub fn generate(
@@ -489,26 +587,21 @@ impl Model {
                 s = saved.fork()?;
                 cached_tokens = prefix.len();
             } else {
-                for &id in prefix {
-                    self.step(&mut s, id, false)?;
-                }
+                self.prefill(&mut s, prefix)?;
                 *cache = Some(s.fork()?);
             }
         }
-        for &id in &prompt[s.tokens.len()..] {
-            self.step(&mut s, id, false)?;
-        }
+        let remaining = &prompt[s.tokens.len()..];
+        self.prefill(&mut s, remaining)?;
+        // Metal queues work asynchronously. Attribute queued prompt work to prefill.
+        self.device.synchronize()?;
         let prefill = start.elapsed();
         let decode_start = Instant::now();
         let mut id = *ids.last().unwrap();
         let mut out = vec![];
         let mut stopped = false;
         for _ in 0..limit.min(context - ids.len()) {
-            id = self
-                .step(&mut s, id, true)?
-                .unwrap()
-                .argmax(0)?
-                .to_scalar::<u32>()?;
+            id = self.step(&mut s, id)?.argmax(0)?.to_scalar::<u32>()?;
             if matches!(id, 248044 | 248046 | 248063..=248065) {
                 stopped = true;
                 break;
@@ -565,6 +658,30 @@ fn selected_rows(scores: &[f32], pos: usize) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn chunked_convolution_preserves_history() -> Result<()> {
+        let d = &Device::Cpu;
+        let w = T::new(&[[0.25f32, 0.5, -0.5, 1.]], d)?.repeat((8192, 1))?;
+        let mut single = vec![];
+        let mut batch = vec![];
+        let mut pos = 0;
+        for n in [2, 1, 5, 1, 2] {
+            let input = T::arange(pos as u32, (pos + n) as u32, d)?
+                .to_dtype(DType::F32)?
+                .reshape((n, 1))?
+                .repeat((1, 8192))?;
+            let actual = conv_batch(&mut batch, input.clone(), &w)?;
+            for i in 0..n {
+                let expected = conv(&mut single, input.get(i)?, &w, 1)?;
+                assert_eq!(
+                    expected.flatten_all()?.to_vec1::<f32>()?,
+                    actual.get(i)?.to_vec1::<f32>()?
+                );
+            }
+            pos += n;
+        }
+        Ok(())
+    }
     #[test]
     fn forks_keep_distinct_kv_storage() -> Result<()> {
         let mut s = Sequence::default();
@@ -680,6 +797,37 @@ fn system_cache_with_four_layers() -> Result<()> {
     });
     let mut model = Model::load(cp, Device::new_metal(0)?)?;
     model.layers.truncate(4);
+    let ids = include_str!("../tests/fixtures/tool.ref")
+        .lines()
+        .take(67)
+        .map(str::parse)
+        .collect::<Result<Vec<u32>, _>>()?;
+    let compare = |batch: usize| -> Result<_> {
+        let mut state = Sequence::default();
+        model.device.synchronize()?;
+        let start = Instant::now();
+        for chunk in ids.chunks(batch) {
+            model.forward(&mut state, chunk)?;
+        }
+        model.device.synchronize()?;
+        println!(
+            "four layers, {} tokens, batch {batch}: {:?}",
+            ids.len(),
+            start.elapsed()
+        );
+        model.step(&mut state, 198)
+    };
+    let single = compare(1)?;
+    let batched = compare(32)?;
+    let diff = (&single - &batched)?;
+    let rms = diff.sqr()?.mean_all()?.sqrt()?.to_scalar::<f32>()?;
+    let max = diff.abs()?.max_all()?.to_scalar::<f32>()?;
+    println!("prefill logit RMS {rms}, max {max}");
+    assert!(rms < 0.002 && max < 0.01);
+    assert_eq!(
+        single.argmax(0)?.to_scalar::<u32>()?,
+        batched.argmax(0)?.to_scalar::<u32>()?
+    );
     let run = |system: &str, user: &str| {
         model.generate(
             serde_json::json!({"messages":[
