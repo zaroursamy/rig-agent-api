@@ -213,11 +213,15 @@ impl Layer {
     fn mix(&self, name: &str, x: &T) -> Result<(T, Option<T>)> {
         let n = x.dim(0)?;
         let w = self.w(&format!("{name}_norm")).reshape((4, 2048))?;
-        let scale = (x.sqr()?.mean_keepdim(2)? + 1e-6)?.sqrt()?;
-        let xn = x
-            .broadcast_div(&scale)?
-            .broadcast_mul(&w)?
-            .reshape((n, 8192))?;
+        let normalize = || -> Result<T> {
+            #[cfg(feature = "metal")]
+            if x.device().is_metal() {
+                return crate::fused::stream_norm(x, &w);
+            }
+            let scale = (x.sqr()?.mean_keepdim(2)? + 1e-6)?.sqrt()?;
+            Ok(x.broadcast_div(&scale)?.broadcast_mul(&w)?)
+        };
+        let xn = normalize()?.reshape((n, 8192))?;
         let head = name == "output_hc";
         let down = if head { "down" } else { "down_inject" };
         let lo = (self.mm(&format!("{name}_{down}"), &xn)? * 0.25)?;
@@ -247,6 +251,23 @@ impl Layer {
         let n = x.dim(0)?;
         let qkvz = self.mm("attn_qkv_gate", x)?;
         let ba = self.mm("ssm_beta_alpha", x)?;
+        let qkv = conv_batch(
+            &mut c.conv,
+            qkvz.narrow(1, 0, 8192)?.contiguous()?,
+            self.w("ssm_conv1d"),
+        )?;
+        #[cfg(feature = "metal")]
+        if x.device().is_metal() {
+            let rows = crate::fused::delta(
+                &qkv,
+                &ba,
+                self.w("ssm_dt.bias"),
+                self.w("ssm_a"),
+                &mut c.state,
+            )?;
+            let gated = crate::fused::norm_gate(&rows, self.w("ssm_norm"), &qkvz)?;
+            return self.mm("ssm_out", &gated);
+        }
         let beta = sigmoid(&ba.narrow(1, 0, 32)?)?.reshape((n, 32, 1))?;
         let a = ba.narrow(1, 32, 32)?.broadcast_add(self.w("ssm_dt.bias"))?;
         let sp = (a.relu()? + (a.abs()?.neg()?.exp()? + 1.)?.log()?)?;
@@ -254,11 +275,6 @@ impl Layer {
             .broadcast_mul(self.w("ssm_a"))?
             .exp()?
             .reshape((n, 32, 1, 1))?;
-        let qkv = conv_batch(
-            &mut c.conv,
-            qkvz.narrow(1, 0, 8192)?.contiguous()?,
-            self.w("ssm_conv1d"),
-        )?;
         // GGUF V heads were permuted into tiled order during conversion.
         let heads = |start| -> Result<T> {
             let t = qkv.narrow(1, start, 2048)?.reshape((n, 16, 128))?;
@@ -374,7 +390,13 @@ impl Layer {
         let expert = |suffix: &str, i: usize| -> Result<T> {
             let mat =
                 |name: &str, t: &T| self.weights[&format!("ffn_{name}_{suffix}")][i].forward(t);
-            let mid = (mat("gate", x)?.silu()? * mat("up", x)?)?;
+            let gate = mat("gate", x)?;
+            let up = mat("up", x)?;
+            #[cfg(feature = "metal")]
+            if x.device().is_metal() {
+                return Ok(mat("down", &crate::fused::swiglu(&gate, &up)?)?);
+            }
+            let mid = (gate.silu()? * up)?;
             Ok(mat("down", &mid)?)
         };
         let gate = sigmoid(
@@ -544,6 +566,25 @@ impl Model {
             .map(|&id| Ok(self.step(&mut s, id)?.to_vec1()?))
             .collect()
     }
+    /// Populate only complete ChatML system messages, including tool definitions.
+    pub fn warm_system(&self, request: serde_json::Value, context: usize) -> Result<usize> {
+        let ids = self.chat.encode(&self.chat.render(request)?)?;
+        let prefix = system_prefix(&ids);
+        ensure!(
+            !prefix.is_empty() && prefix.len() < context,
+            "invalid system prefix length {} for context {context}",
+            prefix.len()
+        );
+        let mut state = Box::default();
+        self.prefill(&mut state, prefix)?;
+        self.device.synchronize()?;
+        *self
+            .system
+            .lock()
+            .map_err(|_| anyhow::anyhow!("system cache poisoned"))? = Some(state);
+        Ok(prefix.len())
+    }
+
     pub fn generate(
         &self,
         request: serde_json::Value,
@@ -847,6 +888,16 @@ fn system_cache_with_four_layers() -> Result<()> {
     assert_eq!(next.cached_tokens, first.input_tokens);
     assert_eq!(next.text, model.generate(follow, 128, 2)?.text);
     assert!(model.generate_in(&mut session, req, 128, 1)?.cached_tokens < first.input_tokens);
+    let prefix = model.warm_system(
+        serde_json::json!({"messages":[
+            {"role":"system","content":"En anglais"},
+            {"role":"user","content":"Placeholder"}
+        ]}),
+        128,
+    )?;
+    let startup = run("En anglais", "Salut")?;
+    assert_eq!(startup.cached_tokens, prefix);
+    assert!(prefix > 0 && prefix < startup.input_tokens);
     let cold = run("En français", "Bonjour")?;
     assert_eq!(cold.cached_tokens, 0);
     let warm = run("En français", "Salut")?;
@@ -888,5 +939,40 @@ fn indexed_moe_matches_individual_experts() -> Result<()> {
     let actual = layer.moe(&x)?;
     let error = (actual - expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
     assert!(error < 0.001, "max MoE error {error}");
+    Ok(())
+}
+
+#[cfg(all(test, feature = "metal"))]
+#[test]
+#[ignore = "fixed-token Metal benchmark, requires QWEN4_MODEL_PATH"]
+fn replay_benchmark() -> Result<()> {
+    let model = Model::metal(std::env::var("QWEN4_MODEL_PATH")?)?;
+    let ids = include_str!("../tests/fixtures/tool.ref")
+        .lines()
+        .take(160)
+        .map(str::parse)
+        .collect::<Result<Vec<u32>, _>>()?;
+    for run in 0..=3 {
+        let mut state = Sequence::default();
+        model.device.synchronize()?;
+        let start = Instant::now();
+        model.prefill(&mut state, &ids[..127])?;
+        model.step(&mut state, ids[127])?;
+        model.device.synchronize()?;
+        let prefill = start.elapsed();
+        let start = Instant::now();
+        for &id in &ids[128..] {
+            model.step(&mut state, id)?;
+            model.device.synchronize()?;
+        }
+        let decode = start.elapsed();
+        if run > 0 {
+            println!(
+                "REPLAY {:.6} {:.6}",
+                prefill.as_secs_f64(),
+                decode.as_secs_f64()
+            );
+        }
+    }
     Ok(())
 }

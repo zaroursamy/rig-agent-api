@@ -48,11 +48,18 @@ Avec un fichier `.env`, utilisez `make run`. Le serveur écoute par défaut sur
 Les anciennes options GPU, serveur et sources de llama.cpp sont ignorées.
 Le modèle décode en mode glouton avec réflexion désactivée. Sur Metal, le moteur traite
 le prompt par lots de 32 tokens au maximum. Les projections, le routage
-et l’attention dense sont groupés. Les mises à jour récurrentes GDN et la
-sélection des lignes en attention sparse restent séquentielles. Les caches KV
+et l’attention dense sont groupés. Dans les 30 couches Gated DeltaNet,
+un noyau Metal parcourt les tokens du lot dans l’ordre et conserve l’état
+récurrent en registres. Un deuxième noyau applique RMSNorm et la porte
+sigmoïde. Les quatre flux utilisent une RMSNorm fusionnée et les experts
+fusionnent SiLU et multiplication. La sélection sparse reste séquentielle. Les caches KV
 de Candle sont alloués par blocs de 512 tokens, avec des buffers distincts
 pour chaque requête. Le moteur conserve un seul préfixe système en mémoire,
-outils compris. Si les tokens correspondent exactement, chaque appel reprend
+outils compris. Avant l’ouverture du port, Rig prépare une requête interne
+avec le préambule et les outils configurés. Seul le préfixe système est évalué.
+Le log `system cache ready` indique sa taille et le temps de préchauffage GPU.
+En cas d’échec, le serveur ne démarre pas.
+Si les tokens correspondent exactement, chaque appel reprend
 une copie de cet état. Entre les tours d’une même requête, le moteur reprend
 aussi l’état du tour précédent si tous ses tokens correspondent au début du
 nouveau prompt. Cet état est libéré à la fin de la requête. Un verrou sérialise les inférences sur des threads bloquants.
@@ -205,6 +212,39 @@ Le volume théorique résident est de 21 206 929 920 octets. Avant les optimisat
 génération. Le pic d’empreinte du processus de parité atteint 21,99 Go.
 Ces mesures portent sur un contexte court. La parité des logits d’un prompt
 dépassant le budget QSA de 2 048 tokens reste à mesurer.
+
+### Benchmark comparatif Metal
+
+Avec les mêmes variables que pour la parité, compiler le programme de mesure
+séparément de l’API. Vérifier dans le journal llama.cpp que les 41 couches
+(projection de sortie comprise) sont sur le GPU.
+
+```sh
+clang -O3 -I"$LLAMA_SRC/include" -I"$LLAMA_SRC/ggml/include" scripts/bench.c \
+  -L"$LLAMA_LIB" -Wl,-rpath,"$LLAMA_LIB" -llama -o /tmp/qwen-bench
+python3 scripts/bench.py /tmp/qwen-bench 2> /tmp/qwen-bench.log
+grep offloaded /tmp/qwen-bench.log
+```
+
+Les deux processus utilisent successivement le même GGUF et les 160 premiers
+tokens de `tests/fixtures/tool.ref` dans la crate. Après un passage de chauffe,
+le script rapporte les médianes de trois passages avec état remis à zéro.
+Le préremplissage inclut la projection du 128e token. Candle traite 127 tokens
+par lots de 32 au plus puis le dernier séparément, llama.cpp reçoit les 128
+ensemble. Le décodage impose 32 tokens un à un avec synchronisation GPU à
+chaque étape. Le chargement, le rendu du chat, l’échantillonnage et HTTP sont exclus.
+
+Mesures locales sur Apple M4 Pro, Qwen4-35B-A3B Q4_K_M, en tokens/s.
+La référence Candle utilise le même test ajouté à la révision indiquée.
+
+| Moteur | Préremplissage | Décodage |
+| --- | ---: | ---: |
+| Candle avant optimisation (`b875e4f`) | 27,65 | 16,08 |
+| Candle avec noyaux fusionnés | 125,92 | 32,48 |
+| llama.cpp | 500,68 | 48,00 |
+
+Ces chiffres décrivent un contexte court. Le temps de préremplissage de
+Candle reste 3,98 fois celui de llama.cpp et le décodage 1,48 fois plus long.
 
 ### Audit du binaire
 

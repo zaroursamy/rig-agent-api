@@ -49,6 +49,9 @@ def check(turns):
             trace = re.sub(r'\x1b\[[0-9;]*m', '', log.read().decode())
             print(trace, flush=True)
         assert re.search(r'agent tool invoked.*tool="add".*a=17\.0.*b=25\.0.*result=42\.0', trace)
+        assert trace.index("system cache ready") < trace.index("listening on")
+        cached = re.findall(r'cached_tokens=(\d+)', trace)
+        assert len(cached) >= 2 and int(cached[0]) > 0 and cached[0] == cached[1]
         if turns == 1:
             assert 'max turns limit of 1' in trace.lower()
         else:

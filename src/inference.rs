@@ -11,6 +11,7 @@ use tokio::sync::Mutex;
 use crate::config::Config;
 
 tokio::task_local! {
+    pub(crate) static WARMUP: ();
     pub(crate) static CHAT_SESSION: std::cell::RefCell<Session>;
 }
 
@@ -74,10 +75,25 @@ impl Engine {
         body: &[u8],
         session: &mut Session,
         wait: std::time::Duration,
+        warmup: bool,
     ) -> Result<(StatusCode, Bytes)> {
         let req: Value = serde_json::from_slice(body)?;
         let messages = req["messages"].as_array().context("missing messages")?;
         let turn = messages.len();
+        if warmup {
+            let start = std::time::Instant::now();
+            let tokens = self.model.warm_system(req, self.context)?;
+            tracing::info!(
+                cached_tokens = tokens,
+                prefill_ms = start.elapsed().as_millis() as u64,
+                "system cache ready"
+            );
+            // End Rig's startup turn without sampling or invoking a tool.
+            let reply = json!({"id":"warmup","object":"chat.completion","created":0,"model":"Qwen4-35B-A3B",
+                "choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":tokens,"completion_tokens":0,"total_tokens":tokens}});
+            return Ok((StatusCode::OK, serde_json::to_vec(&reply)?.into()));
+        }
         if let Some(result) = messages.last().filter(|m| m["role"] == "tool") {
             tracing::debug!(content=%result["content"], "tool result passed to model");
         }
@@ -122,13 +138,14 @@ impl HttpClientExt for LocalInference {
             }
 
             let body = request.into_body();
+            let warmup = WARMUP.try_with(|_| ()).is_ok();
             let queued = std::time::Instant::now();
             let engine = engine.lock_owned().await;
             let mut session = CHAT_SESSION
                 .try_with(|cell| cell.take())
                 .unwrap_or_default();
             let (reply, session) = tokio::task::spawn_blocking(move || {
-                let reply = engine.complete(&body, &mut session, queued.elapsed());
+                let reply = engine.complete(&body, &mut session, queued.elapsed(), warmup);
                 (reply, session)
             })
             .await

@@ -31,6 +31,10 @@ async fn main() -> anyhow::Result<()> {
     let config = Config::from_env()?;
     let settings = config.clone();
     let agent = tokio::task::spawn_blocking(move || agent::build(&settings)).await??;
+    // Render the same preamble and tool schema as /chat before binding.
+    inference::WARMUP
+        .scope((), async { agent.prompt(".").await })
+        .await?;
     let state = state::AppState::new(agent);
 
     let listener = tokio::net::TcpListener::bind(&config.bind_address).await?;

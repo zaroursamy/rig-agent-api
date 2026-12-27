@@ -6,3 +6,6 @@ mod model;
 pub use model::{Generation, Model, Session};
 #[cfg(feature = "metal")]
 mod experts;
+
+#[cfg(feature = "metal")]
+mod fused;

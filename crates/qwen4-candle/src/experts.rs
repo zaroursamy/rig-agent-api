@@ -20,8 +20,8 @@ impl Experts {
             .narrow(1, 0, 8)?
             .contiguous()?;
         let weights = candle_nn::ops::softmax(&scores.gather(&ids, 1)?, 1)?;
-        let gate = indexed(&self.gate, x, &ids, 2048, 512)?.silu()?;
-        let mid = (gate * indexed(&self.up, x, &ids, 2048, 512)?)?;
+        let gate = indexed(&self.gate, x, &ids, 2048, 512)?;
+        let mid = crate::fused::swiglu(&gate, &indexed(&self.up, x, &ids, 2048, 512)?)?;
         let y = indexed(&self.down, &mid, &ids, 512, 2048)?;
         Ok(y.broadcast_mul(&weights.unsqueeze(2)?)?.sum(1)?)
     }
