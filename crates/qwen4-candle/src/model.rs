@@ -4,6 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use candle_core::{DType, Device, Module, Tensor as T, quantized::QMatMul};
+use candle_nn::kv_cache::{Cache as PoolCache, KvCache};
 use candle_nn::ops::{sigmoid, softmax};
 use std::{
     collections::HashMap,
@@ -14,13 +15,12 @@ use std::{
 #[derive(Default)]
 struct Layer(HashMap<String, Vec<QMatMul>>);
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Cache {
     conv: Vec<T>,
     state: Option<T>,
-    keys: Option<T>,
-    values: Option<T>,
-    pools: Option<T>,
+    kv: KvCache,
+    pools: PoolCache,
     tail: Vec<T>,
 }
 
@@ -119,13 +119,36 @@ fn rope(x: T, pos: usize) -> Result<T> {
     )?)
 }
 
-fn append(cache: &mut Option<T>, x: T, axis: usize) -> Result<&T> {
-    let next = if let Some(prev) = cache.as_ref() {
-        T::cat(&[prev, &x], axis)?
-    } else {
-        x
-    };
-    Ok(cache.insert(next))
+impl Default for Cache {
+    fn default() -> Self {
+        // Allocate on first use and grow by blocks for long contexts.
+        Self {
+            kv: KvCache::new(1, 512),
+            pools: PoolCache::new(0, 128),
+            conv: vec![],
+            state: None,
+            tail: vec![],
+        }
+    }
+}
+
+impl Sequence {
+    fn fork(&self) -> Result<Box<Self>> {
+        // Candle appends in place. Only immutable recurrent tensors can share
+        // storage with another request, including when two turns interleave.
+        let mut copy = Box::new(self.clone());
+        for (src, dst) in self.layers.iter().zip(&mut copy.layers) {
+            if let (Some(k), Some(v)) = (src.kv.k()?, src.kv.v()?) {
+                dst.kv = KvCache::new(1, src.kv.k_cache().max_seq_len());
+                dst.kv.append(&k.contiguous()?, &v.contiguous()?)?;
+            }
+            if let Some(pools) = src.pools.current_data()? {
+                dst.pools = PoolCache::new(0, src.pools.max_seq_len());
+                dst.pools.append(&pools)?;
+            }
+        }
+        Ok(copy)
+    }
 }
 
 impl Layer {
@@ -212,7 +235,7 @@ impl Layer {
         if c.tail.len() == 4 {
             let pool = T::cat(&c.tail, 0)?.mean_keepdim(0)?;
             let k = rope(rms(&pool, self.w("indexer.k_norm"))?, pos - 3)?;
-            append(&mut c.pools, k, 0)?;
+            c.pools.append(&k)?;
             c.tail.clear();
         }
         // All complete groups and the causal tail fit until group 513.
@@ -227,7 +250,7 @@ impl Layer {
             pos,
         )?;
         let scores = q
-            .matmul(&c.pools.as_ref().unwrap().t()?)?
+            .matmul(&c.pools.current_data()?.unwrap().t()?)?
             .relu()?
             .sum(0)?
             .to_vec1::<f32>()?;
@@ -247,15 +270,15 @@ impl Layer {
             pos,
         )?;
         let v = self.mm("attn_v", x)?;
-        let update = |cache: &mut Option<T>, new: T| -> Result<T> {
-            let all = append(cache, new.reshape((2, 1, 256))?, 1)?;
-            Ok(match &selection {
-                Some(ids) => all.index_select(ids, 1)?,
-                None => all.clone(),
-            })
+        let (keys, values) =
+            c.kv.append(&k.reshape((2, 1, 256))?, &v.reshape((2, 1, 256))?)?;
+        let (keys, values) = match selection {
+            Some(ids) => (
+                keys.contiguous()?.index_select(&ids, 1)?,
+                values.contiguous()?.index_select(&ids, 1)?,
+            ),
+            None => (keys, values),
         };
-        let keys = update(&mut c.keys, k)?;
-        let values = update(&mut c.values, v)?;
         let scores = (q.matmul(&keys.transpose(1, 2)?)? / 16.)?;
         let out = softmax(&scores, 2)?.matmul(&values)?.reshape((16, 256))?;
         let gated = (out * sigmoid(&qg.narrow(1, 256, 256)?.contiguous()?)?)?;
@@ -423,13 +446,13 @@ impl Model {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("system cache poisoned"))?;
             if let Some(saved) = cache.as_ref().filter(|v| v.tokens == prefix) {
-                s = saved.clone();
+                s = saved.fork()?;
                 cached_tokens = prefix.len();
             } else {
                 for &id in prefix {
                     self.step(&mut s, id, false)?;
                 }
-                *cache = Some(s.clone());
+                *cache = Some(s.fork()?);
             }
         }
         for &id in &prompt[s.tokens.len()..] {
@@ -503,6 +526,27 @@ fn selected_rows(scores: &[f32], pos: usize) -> Vec<u32> {
 mod tests {
     use super::*;
     #[test]
+    fn forks_keep_distinct_kv_storage() -> Result<()> {
+        let mut s = Sequence::default();
+        let ones = T::ones((2, 1, 1), DType::F32, &Device::Cpu)?;
+        s.layers[3].kv.append(&ones, &ones)?;
+        let mut fork = s.fork()?;
+        s.layers[3].kv.append(&ones, &ones)?;
+        fork.layers[3]
+            .kv
+            .append(&ones.zeros_like()?, &ones.zeros_like()?)?;
+        assert_eq!(
+            s.layers[3]
+                .kv
+                .k()?
+                .unwrap()
+                .flatten_all()?
+                .to_vec1::<f32>()?,
+            vec![1.; 4]
+        );
+        Ok(())
+    }
+    #[test]
     fn cache_stops_before_user_content() {
         let ids = include_str!("../tests/fixtures/tool.ref")
             .lines()
@@ -546,6 +590,20 @@ mod tests {
 fn sparse_attention_with_full_cache() -> Result<()> {
     let cp = Checkpoint::open(std::env::var("QWEN4_MODEL_PATH")?)?;
     let d = Device::new_metal(0)?;
+    // Metal must honor the stride between heads of a partially filled cache.
+    let mut kv = KvCache::new(1, 512);
+    let data = T::arange(0u32, 2 * 7 * 256, &d)?
+        .to_dtype(DType::F32)?
+        .reshape((2, 7, 256))?;
+    let (keys, values) = kv.append(&data, &data)?;
+    let q = T::ones((2, 8, 256), DType::F32, &d)?;
+    let attend = |k: &T, v: &T| -> Result<_> {
+        Ok(q.matmul(&k.transpose(1, 2)?)?
+            .matmul(v)?
+            .flatten_all()?
+            .to_vec1::<f32>()?)
+    };
+    assert_eq!(attend(&keys, &values)?, attend(&data, &data)?);
     let mut layer = Layer::default();
     for (name, w) in cp.tensors {
         if let Some(k) = name.strip_prefix("blk.3.")
@@ -557,12 +615,12 @@ fn sparse_attention_with_full_cache() -> Result<()> {
         }
     }
     // Begin with 513 complete groups, then append one unpooled token.
-    let mut cache = Cache {
-        keys: Some(T::zeros((2, 2052, 256), DType::F32, &d)?),
-        values: Some(T::ones((2, 2052, 256), DType::F32, &d)?),
-        pools: Some(T::zeros((513, 128), DType::F32, &d)?),
-        ..Default::default()
-    };
+    let mut cache = Cache::default();
+    cache.kv.append(
+        &T::zeros((2, 2052, 256), DType::F32, &d)?,
+        &T::ones((2, 2052, 256), DType::F32, &d)?,
+    )?;
+    cache.pools.append(&T::zeros((513, 128), DType::F32, &d)?)?;
     let x = T::ones((1, 2048), DType::F32, &d)?;
     let y = layer.attention(&x, &mut cache, 2052)?;
     assert_eq!(y.dims(), [1, 2048]);
