@@ -13,7 +13,11 @@ use std::{
 };
 
 #[derive(Default)]
-struct Layer(HashMap<String, Vec<QMatMul>>);
+struct Layer {
+    weights: HashMap<String, Vec<QMatMul>>,
+    #[cfg(feature = "metal")]
+    experts: Option<crate::experts::Experts>,
+}
 
 #[derive(Clone)]
 struct Cache {
@@ -153,13 +157,13 @@ impl Sequence {
 
 impl Layer {
     fn w(&self, name: &str) -> &T {
-        match &self.0[name][0] {
+        match &self.weights[name][0] {
             QMatMul::Tensor(t) => t,
             _ => unreachable!(),
         }
     }
     fn mm(&self, name: &str, x: &T) -> Result<T> {
-        self.0[name][0]
+        self.weights[name][0]
             .forward(x)
             .with_context(|| format!("project {name}"))
     }
@@ -285,29 +289,54 @@ impl Layer {
         self.mm("attn_output", &gated.reshape((1, 4096))?)
     }
     fn moe(&self, x: &T) -> Result<T> {
-        let scores = self
-            .mm("ffn_gate_inp", x)?
-            .flatten_all()?
-            .to_vec1::<f32>()?;
+        let scores = self.mm("ffn_gate_inp", x)?;
+        let expert = |suffix: &str, i: usize| -> Result<T> {
+            let mat =
+                |name: &str, t: &T| self.weights[&format!("ffn_{name}_{suffix}")][i].forward(t);
+            let mid = (mat("gate", x)?.silu()? * mat("up", x)?)?;
+            Ok(mat("down", &mid)?)
+        };
+        let gate = sigmoid(
+            &x.broadcast_mul(&self.w("ffn_gate_inp_shexp").reshape((1, 2048))?)?
+                .sum_keepdim(1)?,
+        )?;
+        let mut y = expert("shexp", 0)?.broadcast_mul(&gate)?;
+        #[cfg(feature = "metal")]
+        if let Some(experts) = &self.experts {
+            return Ok((y + experts.forward(x, &scores)?)?);
+        }
+        let scores = scores.flatten_all()?.to_vec1::<f32>()?;
         let ids = top(&scores, 8);
         let weights: Vec<_> = ids
             .iter()
             .map(|&i| (scores[i] - scores[ids[0]]).exp())
             .collect();
         let sum = weights.iter().sum::<f32>();
-        let expert = |suffix: &str, i: usize| -> Result<T> {
-            let mat = |name: &str, t: &T| self.0[&format!("ffn_{name}_{suffix}")][i].forward(t);
-            let mid = (mat("gate", x)?.silu()? * mat("up", x)?)?;
-            Ok(mat("down", &mid)?)
-        };
-        let gate =
-            sigmoid(&(x * self.w("ffn_gate_inp_shexp").reshape((1, 2048))?)?.sum_keepdim(1)?)?;
-        let mut y = expert("shexp", 0)?.broadcast_mul(&gate)?;
         for (i, w) in ids.into_iter().zip(weights) {
             y = (y + (expert("exps", i)? * (w / sum) as f64)?)?;
         }
         Ok(y)
     }
+}
+
+#[cfg(feature = "metal")]
+fn load_experts(
+    cp: &mut Checkpoint,
+    i: usize,
+    d: &candle_core::MetalDevice,
+) -> Result<crate::experts::Experts> {
+    let mut load = |name| -> Result<_> {
+        let w = cp
+            .tensors
+            .remove(&format!("blk.{i}.ffn_{name}_exps.weight"))
+            .context("missing expert matrix")?;
+        Ok(d.new_buffer_with_data(&w.part(0, 1)?)?)
+    };
+    Ok(crate::experts::Experts {
+        gate: load("gate")?,
+        up: load("up")?,
+        down: load("down")?,
+    })
 }
 
 impl Model {
@@ -327,6 +356,17 @@ impl Model {
         let embedding = cp.tensors.remove("token_embd.weight").unwrap();
         let ple = cp.tensors.remove("per_layer_token_embd.weight").unwrap();
         let mut layers: Vec<_> = (0..40).map(|_| Layer::default()).collect();
+        #[cfg(feature = "metal")]
+        if let Device::Metal(d) = &device {
+            for (i, layer) in layers.iter_mut().enumerate() {
+                if cp
+                    .tensors
+                    .contains_key(&format!("blk.{i}.ffn_gate_exps.weight"))
+                {
+                    layer.experts = Some(load_experts(&mut cp, i, d)?);
+                }
+            }
+        }
         let mut head = Layer::default();
         for (name, w) in cp.tensors {
             let key = name.strip_suffix(".weight").unwrap_or(&name);
@@ -336,7 +376,7 @@ impl Model {
             } else {
                 (&mut head, key)
             };
-            layer.0.insert(
+            layer.weights.insert(
                 key.to_owned(),
                 w.load(&device).with_context(|| format!("loading {name}"))?,
             );
@@ -610,7 +650,7 @@ fn sparse_attention_with_full_cache() -> Result<()> {
             && (k.starts_with("attn_") || k.starts_with("indexer."))
         {
             layer
-                .0
+                .weights
                 .insert(k.trim_end_matches(".weight").to_string(), w.load(&d)?);
         }
     }
@@ -668,5 +708,37 @@ fn system_cache_with_four_layers() -> Result<()> {
     assert_eq!(fresh.cached_tokens, 0);
     assert_eq!(fresh.text, warm.text);
     assert_eq!(fresh.output_tokens, warm.output_tokens);
+    Ok(())
+}
+
+#[cfg(all(test, feature = "metal"))]
+#[test]
+#[ignore = "requires local GGUF and Metal"]
+fn indexed_moe_matches_individual_experts() -> Result<()> {
+    let mut cp = Checkpoint::open(std::env::var("QWEN4_MODEL_PATH")?)?;
+    let d = Device::new_metal(0)?;
+    let mut layer = Layer::default();
+    for (name, w) in &cp.tensors {
+        if let Some(k) = name.strip_prefix("blk.0.ffn_") {
+            layer.weights.insert(
+                format!("ffn_{}", k.trim_end_matches(".weight")),
+                w.load(&d)?,
+            );
+        }
+    }
+    let x = T::arange(0u32, 3 * 2048, &d)?
+        .to_dtype(DType::F32)?
+        .sin()?
+        .reshape((3, 2048))?;
+    let expected = T::cat(
+        &(0..3)
+            .map(|i| layer.moe(&x.narrow(0, i, 1)?))
+            .collect::<Result<Vec<_>>>()?,
+        0,
+    )?;
+    layer.experts = Some(load_experts(&mut cp, 0, d.as_metal_device()?)?);
+    let actual = layer.moe(&x)?;
+    let error = (actual - expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
+    assert!(error < 0.001, "max MoE error {error}");
     Ok(())
 }

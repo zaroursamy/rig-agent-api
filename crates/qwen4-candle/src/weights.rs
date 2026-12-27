@@ -232,7 +232,7 @@ impl Checkpoint {
 }
 
 impl Weight {
-    fn part(&self, i: usize, count: usize) -> Result<Vec<u8>> {
+    pub(crate) fn part(&self, i: usize, count: usize) -> Result<Vec<u8>> {
         ensure!(i < count, "row {i} out of range");
         let size = self.bytes / count;
         let mut data = vec![0; size];
@@ -283,8 +283,8 @@ impl Weight {
         if self.kind == 0 || self.kind == 30 {
             return Ok(vec![QMatMul::Tensor(self.dense(d)?)]);
         }
-        // Candle's indexed_moe_forward is CUDA-only. Store disjoint expert
-        // matrices so Metal can dispatch only the eight selected GEMVs.
+        // Separate expert matrices for CPU and the Metal parity reference.
+        // Production Metal loads packed experts directly in Model::load.
         let count = if self.dims.len() == 3 {
             self.dims[0]
         } else {

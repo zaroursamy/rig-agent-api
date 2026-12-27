@@ -185,13 +185,15 @@ les métadonnées, le deuxième 118 tenseurs et le troisième 764.
 
 Les deux tables d’embeddings restent sur disque. Un token lit 16 lignes
 IQ4_NL de 72 octets et une ligne Q8_0 de 2 176 octets. Les autres matrices
-quantifiées restent compressées. Candle réserve son opération MoE indexée
-à CUDA, donc chaque expert dispose de ses propres matrices Metal. Seuls huit
+quantifiées restent compressées. Le routage MoE reste sur le GPU. Les matrices
+des 256 experts sont stockées ensemble par projection et le noyau Metal
+`kernel_mul_mv_id_q4_K_f32` de Candle lit les huit experts sélectionnés.
+Seuls ces huit
 experts routés et l’expert partagé participent au calcul de chaque couche.
 Les poids BF16 sont étendus en F32. La plus grande copie temporaire de poids
 est la projection de sortie Q8_0 de 540 344 320 octets.
 
-Le volume théorique résident est de 21 206 929 920 octets. Metal rapporte
+Le volume théorique résident est de 21 206 929 920 octets. Avant les optimisations, Metal rapportait
 21 207 990 272 octets après chargement et 21 290 106 880 après le test de
 génération. Le pic d’empreinte du processus de parité atteint 21,99 Go.
 Ces mesures portent sur un contexte court. La parité des logits d’un prompt
