@@ -49,8 +49,9 @@ Les anciennes options GPU, serveur et sources de llama.cpp sont ignorées.
 Le modèle décode en mode glouton avec réflexion désactivée. Le moteur traite
 le prompt token par token. Il conserve un seul préfixe système en mémoire,
 outils compris. Si les tokens correspondent exactement, chaque appel reprend
-une copie de cet état. Les messages utilisateur et les résultats des outils
-restent hors du cache. Un verrou sérialise les inférences sur des threads bloquants.
+une copie de cet état. Entre les tours d’une même requête, le moteur reprend
+aussi l’état du tour précédent si tous ses tokens correspondent au début du
+nouveau prompt. Cet état est libéré à la fin de la requête. Un verrou sérialise les inférences sur des threads bloquants.
 
 Le log `local inference` indique l’attente avant exécution (`wait_ms`), le nombre
 de tokens réutilisés (`cached_tokens`) sur le total (`prompt_tokens`), le temps

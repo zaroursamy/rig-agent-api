@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use qwen4_candle::{Generation, Model};
+use qwen4_candle::{Generation, Model, Session};
 use rig::http_client::{
     self, Bytes, Error, HttpClientExt, LazyBody, Method, MultipartForm, Request, Response,
     StatusCode, StreamingResponse,
@@ -9,6 +9,10 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use crate::config::Config;
+
+tokio::task_local! {
+    pub(crate) static CHAT_SESSION: std::cell::RefCell<Session>;
+}
 
 struct Engine {
     model: Model,
@@ -65,14 +69,21 @@ fn completion(g: Generation, turn: usize) -> Result<Value> {
 }
 
 impl Engine {
-    fn complete(&self, body: &[u8], wait: std::time::Duration) -> Result<(StatusCode, Bytes)> {
+    fn complete(
+        &self,
+        body: &[u8],
+        session: &mut Session,
+        wait: std::time::Duration,
+    ) -> Result<(StatusCode, Bytes)> {
         let req: Value = serde_json::from_slice(body)?;
         let messages = req["messages"].as_array().context("missing messages")?;
         let turn = messages.len();
         if let Some(result) = messages.last().filter(|m| m["role"] == "tool") {
             tracing::debug!(content=%result["content"], "tool result passed to model");
         }
-        let g = self.model.generate(req, self.context, self.limit)?;
+        let g = self
+            .model
+            .generate_in(session, req, self.context, self.limit)?;
         tracing::info!(
             wait_ms = wait.as_millis() as u64,
             prompt_tokens = g.input_tokens,
@@ -113,11 +124,17 @@ impl HttpClientExt for LocalInference {
             let body = request.into_body();
             let queued = std::time::Instant::now();
             let engine = engine.lock_owned().await;
-            let (status, body) =
-                tokio::task::spawn_blocking(move || engine.complete(&body, queued.elapsed()))
-                    .await
-                    .map_err(Error::permanent)?
-                    .map_err(|error| Error::Permanent(error.into()))?;
+            let mut session = CHAT_SESSION
+                .try_with(|cell| cell.take())
+                .unwrap_or_default();
+            let (reply, session) = tokio::task::spawn_blocking(move || {
+                let reply = engine.complete(&body, &mut session, queued.elapsed());
+                (reply, session)
+            })
+            .await
+            .map_err(Error::permanent)?;
+            let (status, body) = reply.map_err(|error| Error::Permanent(error.into()))?;
+            let _ = CHAT_SESSION.try_with(|cell| cell.replace(session));
             let body: LazyBody = Box::pin(async move { Ok(body) });
 
             Ok(Response::builder()

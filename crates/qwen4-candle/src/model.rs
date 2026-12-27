@@ -7,7 +7,7 @@ use candle_core::{DType, Device, Module, Tensor as T, quantized::QMatMul};
 use candle_nn::ops::{sigmoid, softmax};
 use std::{
     collections::HashMap,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -31,7 +31,14 @@ struct Sequence {
     tokens: Vec<u32>,
 }
 
+/// Continuation owned by a single agent invocation. Never shared across chats.
+#[derive(Default)]
+pub struct Session {
+    previous: Option<(Arc<()>, Box<Sequence>)>,
+}
+
 pub struct Model {
+    identity: Arc<()>,
     device: Device,
     layers: Vec<Layer>,
     head: Layer,
@@ -321,6 +328,7 @@ impl Model {
             offsets,
             sizes,
             chat,
+            identity: Arc::new(()),
             system: Mutex::default(),
         })
     }
@@ -381,6 +389,16 @@ impl Model {
         context: usize,
         limit: usize,
     ) -> Result<Generation> {
+        self.generate_in(&mut Session::default(), request, context, limit)
+    }
+
+    pub fn generate_in(
+        &self,
+        session: &mut Session,
+        request: serde_json::Value,
+        context: usize,
+        limit: usize,
+    ) -> Result<Generation> {
         let ids = self.chat.encode(&self.chat.render(request)?)?;
         ensure!(
             !ids.is_empty() && ids.len() < context && limit > 0,
@@ -389,26 +407,32 @@ impl Model {
         );
         let start = Instant::now();
         let prompt = &ids[..ids.len() - 1];
-        let prefix = system_prefix(prompt);
-        let mut cache = self
-            .system
-            .lock()
-            .map_err(|_| anyhow::anyhow!("system cache poisoned"))?;
-        // Candle tensors share storage. Each step replaces tensors without
-        // modifying the snapshot's recurrent state or attention buffers.
-        let mut s = match cache.as_deref() {
-            Some(saved) if saved.tokens == prefix => saved.clone(),
-            _ => Sequence::default(),
-        };
-        let cached_tokens = s.tokens.len();
-        if cached_tokens < prefix.len() {
-            for &id in prefix {
-                self.step(&mut s, id, false)?;
+        let mut s = match session.previous.take() {
+            Some((owner, state))
+                if Arc::ptr_eq(&owner, &self.identity) && prompt.starts_with(&state.tokens) =>
+            {
+                state
             }
-            *cache = Some(Box::new(s.clone()));
+            _ => Box::default(),
+        };
+        let prefix = system_prefix(prompt);
+        let mut cached_tokens = s.tokens.len();
+        if cached_tokens == 0 && !prefix.is_empty() {
+            let mut cache = self
+                .system
+                .lock()
+                .map_err(|_| anyhow::anyhow!("system cache poisoned"))?;
+            if let Some(saved) = cache.as_ref().filter(|v| v.tokens == prefix) {
+                s = saved.clone();
+                cached_tokens = prefix.len();
+            } else {
+                for &id in prefix {
+                    self.step(&mut s, id, false)?;
+                }
+                *cache = Some(s.clone());
+            }
         }
-        drop(cache);
-        for &id in &prompt[prefix.len()..] {
+        for &id in &prompt[s.tokens.len()..] {
             self.step(&mut s, id, false)?;
         }
         let prefill = start.elapsed();
@@ -428,6 +452,8 @@ impl Model {
             }
             out.push(id);
         }
+        // The sampled stop token has not been consumed by step yet.
+        session.previous = Some((self.identity.clone(), s));
         Ok(Generation {
             cached_tokens,
             prefill,
@@ -566,6 +592,15 @@ fn system_cache_with_four_layers() -> Result<()> {
             3,
         )
     };
+    let mut session = Session::default();
+    let req = serde_json::json!({"messages":[{"role":"user","content":"Bonjour"}]});
+    let first = model.generate_in(&mut session, req.clone(), 128, 1)?;
+    let follow = serde_json::json!({"messages":[{"role":"user","content":"Bonjour"},
+        {"role":"assistant","content":""},{"role":"user","content":"Encore"}]});
+    let next = model.generate_in(&mut session, follow.clone(), 128, 2)?;
+    assert_eq!(next.cached_tokens, first.input_tokens);
+    assert_eq!(next.text, model.generate(follow, 128, 2)?.text);
+    assert!(model.generate_in(&mut session, req, 128, 1)?.cached_tokens < first.input_tokens);
     let cold = run("En français", "Bonjour")?;
     assert_eq!(cold.cached_tokens, 0);
     let warm = run("En français", "Salut")?;

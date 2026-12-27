@@ -34,7 +34,11 @@ pub async fn handler(
 
     tracing::info!(message, "chat request");
 
-    let result = state.agent.prompt(message).await?;
+    let result = crate::inference::CHAT_SESSION
+        .scope(Default::default(), async {
+            state.agent.prompt(message).await
+        })
+        .await?;
 
     Ok(Json(ChatResponse {
         response: result.output(),
