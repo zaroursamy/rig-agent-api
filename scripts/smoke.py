@@ -9,10 +9,13 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
+engine = os.environ.get("INFERENCE_ENGINE", "candle")
+
+
 def check(turns):
     address = '127.0.0.1:39147'
     base = 'http://' + address
-    env = dict(os.environ, BIND_ADDRESS=address, AGENT_MAX_TURNS=str(turns),
+    env = dict(os.environ, INFERENCE_ENGINE=engine, BIND_ADDRESS=address, AGENT_MAX_TURNS=str(turns),
                RUST_LOG='rig_agent_api=debug', QWEN4_CONTEXT_SIZE='1024')
     with tempfile.TemporaryFile() as log:
         proc = subprocess.Popen(['target/release/rig-agent-api'], env=env,
@@ -49,12 +52,13 @@ def check(turns):
             trace = re.sub(r'\x1b\[[0-9;]*m', '', log.read().decode())
             print(trace, flush=True)
         assert re.search(r'agent tool invoked.*tool="add".*a=17\.0.*b=25\.0.*result=42\.0', trace)
-        assert trace.index("system cache ready") < trace.index("listening on")
-        cached = re.findall(r'cached_tokens=(\d+)', trace)
-        assert len(cached) >= 2 and int(cached[0]) > 0 and cached[0] == cached[1]
+        if engine == 'candle':
+            assert trace.index("system cache ready") < trace.index("listening on")
+            cached = re.findall(r'cached_tokens=(\d+)', trace)
+            assert len(cached) >= 2 and int(cached[0]) > 0 and cached[0] == cached[1]
         if turns == 1:
             assert 'max turns limit of 1' in trace.lower()
-        else:
+        elif engine == "candle":
             assert re.search(r'agent tool invoked.*?tool result passed to model[^\n]*42', trace, re.S)
 
 

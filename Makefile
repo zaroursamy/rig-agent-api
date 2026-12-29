@@ -14,7 +14,7 @@ API_URL ?= http://127.0.0.1:3000
 help:
 	@echo "rig-agent-api — cibles disponibles :"
 	@echo ""
-	@echo "  make run         Lance l'API HTTP (alias de 'make api')"
+	@echo "  make run         Lance l'API HTTP (ENGINE=candle ou ENGINE=llamacpp)"
 	@echo "  make api         Lance l’API et charge le GGUF sur Metal"
 	@echo "  make call        Envoie un message de test à $(API_URL)/chat"
 	@echo "  make env         Crée .env depuis .env.example si absent"
@@ -30,6 +30,10 @@ help:
 
 env:
 	@if [ ! -f .env ]; then cp .env.example .env && echo "✓ .env créé depuis .env.example"; else echo "✓ .env existe déjà"; fi
+
+ifneq ($(strip $(ENGINE)),)
+export INFERENCE_ENGINE := $(ENGINE)
+endif
 
 run: api
 

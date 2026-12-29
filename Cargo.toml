@@ -14,8 +14,13 @@ thiserror = "2.0"
 tokio = { version = "1.49", features = ["macros", "rt-multi-thread", "signal", "sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-qwen4-candle = { path = "crates/qwen4-candle", features = ["metal"] }
+qwen4-candle = { optional = true, path = "crates/qwen4-candle", features = ["metal"] }
 
 [workspace]
 members = ["crates/qwen4-candle"]
 resolver = "3"
+
+[features]
+default = ["candle", "llamacpp"]
+candle = ["dep:qwen4-candle"]
+llamacpp = []

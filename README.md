@@ -1,6 +1,6 @@
 # rig-agent-api
 
-API HTTP Axum avec un agent Rig 0.47 et Qwen4-35B-A3B embarqué via Candle.
+API HTTP Axum avec un agent Rig 0.47 et deux moteurs embarqués au choix, Candle (Qwen4-35B-A3B) et llama.cpp.
 L’inférence utilise Metal sur Apple Silicon. Le modèle GGUF est chargé au démarrage.
 
 ## Structure
@@ -12,7 +12,8 @@ src/
 ├── error.rs       # AppError → réponses HTTP (thiserror + IntoResponse)
 ├── state.rs       # AppState partagé (l'agent rig, construit au boot)
 ├── agent.rs       # construction de l’agent et enregistrement des outils
-├── inference.rs   # transport Rig en mémoire vers le moteur Candle
+├── inference.rs   # transport Rig commun
+├── inference/     # adaptateurs candle.rs et llamacpp.rs
 ├── tools/
 │   └── adder.rs   # outil d'exemple : gabarit pour vos prochains tools
 └── api/
@@ -23,14 +24,29 @@ src/
 
 ## Démarrage sur Apple Silicon
 
-Installez Rust stable et les outils de ligne de commande Xcode. Conservez les trois
-shards Q4_K_M dans un même répertoire hors du dépôt. Le binaire contient le moteur
-et utilise le GPU Metal 0. La compilation et le démarrage se font avec Cargo seul.
+Installez Rust stable, les outils de ligne de commande Xcode et CMake 3.24+
+pour llama.cpp. La première compilation télécharge llama.cpp v1.1.1.
+Pour utiliser des sources locales, exportez `LLAMACPP_SOURCE_DIR` avant la compilation.
+
+Par défaut, Cargo inclut les deux moteurs. Un seul modèle est chargé au démarrage.
+Pour changer de moteur, arrêtez le service et relancez-le avec l’autre commande.
+Le choix via `ENGINE` remplace `INFERENCE_ENGINE` dans le shell ou le fichier `.env`.
 
 ```sh
 export QWEN4_MODEL_PATH=/chemin/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
-cargo build --locked --release -p rig-agent-api
-./target/release/rig-agent-api
+make run ENGINE=candle
+# ou
+make run ENGINE=llamacpp
+```
+
+Pour compiler un seul moteur, utilisez l’une des commandes suivantes.
+Candle seul ne nécessite pas CMake. Sans sélection explicite, le binaire
+utilise le seul moteur compilé. Un moteur explicitement demandé mais absent
+provoque une erreur au démarrage.
+
+```sh
+cargo build --locked --release --no-default-features --features candle
+cargo build --locked --release --no-default-features --features llamacpp
 ```
 
 Avec un fichier `.env`, utilisez `make run`. Le serveur écoute par défaut sur
@@ -38,14 +54,19 @@ Avec un fichier `.env`, utilisez `make run`. Le serveur écoute par défaut sur
 
 | Variable | Valeur par défaut et migration |
 | --- | --- |
-| `QWEN4_MODEL_PATH` | Premier shard obligatoire. Repli sur `LLAMACPP_MODEL_PATH` existant |
-| `QWEN4_CONTEXT_SIZE` | 4096 tokens par appel, entrée et sortie comprises. Remplace `LLAMACPP_CONTEXT_SIZE` |
+| `INFERENCE_ENGINE` | `candle` par défaut si disponible, ou `llamacpp` |
+| `QWEN4_MODEL_PATH` | Premier segment GGUF pour Candle. Repli sur `LLAMACPP_MODEL_PATH` |
+| `LLAMACPP_MODEL_PATH` | GGUF pour llama.cpp. Repli sur `QWEN4_MODEL_PATH` |
+| `LLAMACPP_GPU_LAYERS` | `auto`, `all` ou un entier positif pour llama.cpp |
+| `LLAMACPP_CONTEXT_SIZE` | 4096 tokens pour llama.cpp |
+| `QWEN4_CONTEXT_SIZE` | 4096 tokens pour Candle, entrée et sortie comprises |
 | `QWEN4_MAX_TOKENS` | 512 tokens générés au plus par appel |
 | `AGENT_MAX_TURNS` | 10 appels au modèle par requête, dont la réponse finale |
 | `AGENT_PREAMBLE` | Consigne système en français |
 | `BIND_ADDRESS` | Adresse et port du serveur HTTP |
 
-Les anciennes options GPU, serveur et sources de llama.cpp sont ignorées.
+### Fonctionnement de Candle
+
 Le modèle décode en mode glouton avec réflexion désactivée. Sur Metal, le moteur traite
 le prompt par lots de 32 tokens au maximum. Les projections, le routage
 et l’attention dense sont groupés. Dans les 30 couches Gated DeltaNet,
@@ -122,7 +143,8 @@ target/release/examples/check "$QWEN4_MODEL_PATH"
 target/release/examples/check "$QWEN4_MODEL_PATH" tool
 cargo test --locked --release -p qwen4-candle --features metal -- --ignored --nocapture --test-threads=1
 cargo build --locked --release -p rig-agent-api
-python3 scripts/smoke.py
+INFERENCE_ENGINE=candle python3 scripts/smoke.py
+INFERENCE_ENGINE=llamacpp python3 scripts/smoke.py
 ```
 
 Les deux commandes `check` comparent les entrées aux fixtures de l’oracle
@@ -258,11 +280,11 @@ La référence Candle utilise le même test ajouté à la révision indiquée.
 Ces chiffres décrivent un contexte court. Le temps de préremplissage de
 Candle reste 3,98 fois celui de llama.cpp et le décodage 1,48 fois plus long.
 
-### Audit du binaire
+### Audit du binaire Candle seul
 
 ```sh
-cargo tree --locked -p rig-agent-api -e normal,build
-cargo build --release --locked -vv -p rig-agent-api
+cargo tree --locked -p rig-agent-api --no-default-features --features candle -e normal,build
+cargo build --release --locked -vv -p rig-agent-api --no-default-features --features candle
 otool -L target/release/rig-agent-api
 nm -u target/release/rig-agent-api | grep -E 'llama|__Z|__cxa_'
 ```
