@@ -1,6 +1,9 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
+    if !cfg!(feature = "llamacpp") {
+        return;
+    }
     println!("cargo:rerun-if-changed=native/CMakeLists.txt");
     println!("cargo:rerun-if-changed=native/llama.cpp");
     println!("cargo:rerun-if-env-changed=LLAMACPP_SOURCE_DIR");

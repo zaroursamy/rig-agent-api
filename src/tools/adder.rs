@@ -56,7 +56,13 @@ impl Tool for Adder {
         if !args.a.is_finite() || !args.b.is_finite() {
             return Err(AdderError("les nombres doivent être finis".into()));
         }
-        tracing::debug!(tool = Self::NAME, "agent tool invoked");
+        tracing::info!(
+            tool = Self::NAME,
+            a = args.a,
+            b = args.b,
+            result = args.a + args.b,
+            "agent tool invoked"
+        );
         Ok(format!("{}", args.a + args.b))
     }
 }
